@@ -10,6 +10,10 @@ full=1 input that day: aztekc's weekly real-stock pass (2026-11-22; its own Sund
 asking for the full pass when the times moved on 10-22, and GitHub started it hours late).
 Uses the built-in GITHUB_TOKEN (needs actions: write).
 
+A round run again the same morning (n8n's 10:20 PKT recovery start, or GitHub's late backup) starts
+only the sites this round has not started, MIN_GAP apart once the window is over (2026-11-30: GitHub
+cancelled two accounts' morning rounds on 11-29; see started_this_round).
+
 Env: GITHUB_REPOSITORY, GITHUB_REPOSITORY_OWNER, GITHUB_TOKEN (all set by Actions); ONLY = optional
 comma-separated site keys to dispatch instead of the whole account (for testing); SLOT = "morning"
 (05:17 PKT, the default) or "evening" (17:00 PKT): only the sites with that "slot" in the schedule
@@ -37,6 +41,7 @@ SLOT_UTC = {"morning": (0, 17), "evening": (12, 0)}   # scheduler.yml's crons an
 SLOT_MARGIN = timedelta(hours=1)                      # a round begins this long before its time
 WINDOW_SEC = 300 * 60           # spread over 5 h from the start (05:17-10:17 PKT when GitHub is on time)
 MAX_GAP = 20 * 60
+MIN_GAP = 3 * 60                # a round resumed after its window (see started_this_round): the rest quickly
 # Today's weekday in Pakistan time ("Sun"), for a site's "full_on" day
 TODAY = time.strftime("%a", time.gmtime(time.time() + 5 * 3600))
 
@@ -116,16 +121,54 @@ if not ONLY:
               f"({earlier.get('event')} run {earlier.get('id')}): nothing to dispatch")
         raise SystemExit(0)
 
-if SLOT == "evening" and not ONLY:
+def started_this_round():
+    """The sites (scrape.yml run titles, and own workflows' file names) with a run started since this round began
+    (slot_since) that did not fail: queued, running or done.
+
+    2026-11-29: GitHub cancelled the morning Scheduler of Buttler-labss (08:02 PKT) and Bens-labsss (08:30 PKT)
+    halfway through its 5 hours, with no error. Its last sites were never started until GitHub's late backup
+    cron ran the whole round again from 12:40 PKT: prodisknetwork was read at 16:47 PKT, after the 12:50 PKT
+    price run, and the sites already read that morning were read twice. A round run again (n8n's 10:20 PKT
+    recovery start, or the backup) now starts only the sites this round has not started. If GitHub cannot be
+    asked, nothing counts as started (every site goes ahead, as before)."""
+    since = slot_since().strftime("%Y-%m-%dT%H:%M:%SZ")
+    done = set()
+    for wf in sorted({v.get("wf", "scrape") for _, v in mine}):
+        url = f"https://api.github.com/repos/{REPO}/actions/workflows/{wf}.yml/runs"
+        try:
+            r = requests.get(url, headers=hdr, params={"created": f">={since}", "per_page": 100}, timeout=30)
+            runs = r.json().get("workflow_runs", []) if r.status_code == 200 else []
+        except (requests.RequestException, ValueError):
+            continue
+        for x in runs:
+            if x.get("conclusion") not in (None, "success"):
+                continue
+            if wf == "scrape":
+                done.add(str(x.get("display_title") or "").removeprefix("Scrape "))
+            else:
+                done.add(wf)
+    return {s for s, v in mine if (s if v.get("wf", "scrape") == "scrape" else v["wf"]) in done}
+
+
+if not ONLY:
     before = len(mine)
-    mine = [(s, v) for s, v in mine if not (v.get("wf", "scrape") == "scrape" and started_today(s))]
-    if len(mine) < before:
-        print(f"{before - len(mine)} evening site(s) already read today (the pricing run started them): skipped")
+    if SLOT == "evening":
+        mine = [(s, v) for s, v in mine if not (v.get("wf", "scrape") == "scrape" and started_today(s))]
+        if len(mine) < before:
+            print(f"{before - len(mine)} evening site(s) already read today (the pricing run started them): skipped")
+    started = started_this_round()
+    if started:
+        mine = [(s, v) for s, v in mine if s not in started]
+        print(f"{len(started)} site(s) already started this round: skipped ({', '.join(sorted(started))})")
     n = len(mine)
     if not n:
         print(f"no {SLOT} sites left for {OWNER}")
         raise SystemExit(0)
-gap = min(MAX_GAP, WINDOW_SEC // n)
+
+# The rest of the window (05:17-10:17 PKT for the morning) is shared out; a round resumed late (after the
+# window) starts its sites MIN_GAP apart so they are read before the 12:50 PKT price run
+window_left = (slot_since() + SLOT_MARGIN + timedelta(seconds=WINDOW_SEC) - datetime.now(timezone.utc)).total_seconds()
+gap = max(MIN_GAP, min(MAX_GAP, int(window_left) // n)) if not ONLY else min(MAX_GAP, WINDOW_SEC // n)
 
 print(f"{OWNER}: {n} sites, {gap // 60} min apart")
 for i, (site, v) in enumerate(mine):
