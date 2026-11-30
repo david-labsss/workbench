@@ -74,16 +74,18 @@ def part_numbers():
                     ).format(sql.Literal(site), db.run_rows(conn, site, run_id))
             for site, run_id in runs.items())
         # Each in the spelling most rows use: the store's search needs the dashes
-        wanted = conn.execute(sql.SQL(
+        # db.fetch_all: read again without parallel workers when the database's shared memory is full
+        # (2026-11-28 this read failed on it and the store had no scrape that day)
+        wanted = db.fetch_all(conn, sql.SQL(
             "SELECT mode() WITHIN GROUP (ORDER BY v), k FROM ("
             "SELECT site, v, upper(regexp_replace(v, '[^A-Za-z0-9]', '', 'g')) AS k "
             "FROM ({}) x WHERE v <> '') y WHERE length(k) >= {} "
             "GROUP BY k HAVING count(DISTINCT site) >= {} "
             "ORDER BY count(DISTINCT site) DESC, k").format(
-            values, sql.Literal(MIN_LENGTH), sql.Literal(MIN_SITES))).fetchall()
-        found = conn.execute(
+            values, sql.Literal(MIN_LENGTH), sql.Literal(MIN_SITES)))
+        found = db.fetch_all(conn,
             sql.SQL("SELECT DISTINCT part_number FROM {} r").format(
-                db.run_rows(conn, SITE, own_run))).fetchall() if own_run else []
+                db.run_rows(conn, SITE, own_run))) if own_run else []
     todo = {k: pn for pn, k in wanted}
     kept = 0
     for (pn,) in found:

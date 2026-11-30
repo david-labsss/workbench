@@ -61,6 +61,23 @@ def connect():
     return psycopg.connect(url, connect_timeout=30)
 
 
+def fetch_all(conn, query, params=None):
+    """Rows of a big read. Railway's Postgres has little shared memory (/dev/shm): when other queries
+    fill it, a parallel query fails ("could not resize shared memory segment ... No space left on
+    device"; compudevices on 2026-11-28, so the store had no scrape for that day's price run). Then
+    the read runs once more without parallel workers, which need none of it. The rest of this
+    connection stays without them."""
+    try:
+        return conn.execute(query, params).fetchall()
+    except psycopg.Error as e:
+        if "shared memory segment" not in str(e):
+            raise
+        conn.rollback()
+        print("database shared memory full: reading again without parallel workers", flush=True)
+        conn.execute("SET max_parallel_workers_per_gather = 0")
+        return conn.execute(query, params).fetchall()
+
+
 def check():
     """Fail fast before scraping if the database can't be reached."""
     with connect() as conn:
