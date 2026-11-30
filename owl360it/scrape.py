@@ -22,21 +22,26 @@ search in core.js) re-renders the result list by POSTing its state model (the JS
 panel's ks-state attribute) to /search/refresh, /search/changepage, /search/filter ...; the answer
 is {"success": true, "html": "<the result panel>"}. This scraper POSTs the same model to
 /search/refresh:
-  {"CategoryID": <leaf id>, "Page": 1, "PageSize": n, "IncludeInStockOnly": true|false,
+  {"CategoryID": <leaf id>, "Page": p, "PageSize": n, "IncludeInStockOnly": true|false,
    "IncludeVisibleOnly": true, "SortBy": 1, "SortOrder": 1,           # "Lowest Price"
    "Filters": [{"Type": "Brand", "Key": "brands", "Value": "<brand id>"},
                {"Type": "Price", "Key": "price", "Value": "<lo> - <hi>"}], ...}
 The page's own "In Stock" / "All Stock" toggle is IncludeInStockOnly (default In Stock); the
 "Brands" refine list and the price ranges are the page's own filters. The UI offers PageSize 24 /
-48 / 60; the server returns up to 1000 cards per request (more is cut to 1000).
+48 / 60. Since about 2026-11-25 the server returns at most 60 cards per request (PAGE; a bigger
+PageSize is cut to 60, "Page 1 of 9" for 492 products). Until then it returned up to 1000, and
+this scraper fetched every slice in one request; with 60 that read 20,770 of 49,620 products.
 
-Gotchas (all checked 2026-10-20):
+Gotchas (checked 2026-10-20, paging again 2026-11-30):
  - "showing 4.48k products" is rounded. The pager is exact: with PageSize=1, "Page 1 of N" means
    N products. No pager = no products.
- - Paging is unstable: under "Best Match" and "Oldest", page 2 repeats / skips products of page 1
-   (500 products paged by 60 gave 493-497 unique). So no slice is ever paged: every slice holds
-   at most 1000 products and is fetched in ONE request (PageSize=1000), and its card count must
-   equal its exact count.
+ - Paging is most stable under "Lowest Price": a 1,390-product slice paged by 60 gave 1,390
+   unique under Lowest Price, 1,316 under Newest (2026-11-30); "Best Match" and "Oldest" repeat /
+   skip products too (500 paged by 60 gave 493-497, 2026-10-20). Even Lowest Price drops a few
+   products in some slices (34 slices on the 2026-11-30 run, e.g. 474 cards for 476). So every
+   slice is paged under Lowest Price, holds at most SLICE (1000) products, and its cards must
+   reach its exact count; a slice that comes up short is counted and paged once more, then cut
+   by price (its halves are paged the same way).
  - The search window stops at 10,000 ("10k"), another reason to keep slices small.
  - Price range filters split cleanly (59 + 1326 = 1385) and include both ends ("544 - 544" finds
    the two $544.00 products). Cuts are made at half-cent values (x.xx5), which no price equals.
@@ -59,10 +64,10 @@ Per leaf category:
  1. plan: All Stock, PageSize=1 -> exact count (pager) and the "Brands" refine list: brand id,
     exact count and name of the leaf's (up to) 50 biggest brands.
  2. products: one slice per brand (brand filter). A brand over 1000 is cut by price range into
-    halves until each is at most 1000 (counts from PageSize=1 requests). When the brand slices
-    hold fewer than the leaf's count (brands past the list's 50), the whole leaf is fetched in
-    price slices too and the products it adds get their brand from their product page's "Brand
-    Name" line (one page each, ~48 per run).
+    halves until each is at most 1000 (counts from PageSize=1 requests); each slice is read in
+    pages of 60. When the brand slices hold fewer than the leaf's count (brands past the list's
+    50), the whole leaf is fetched in price slices too and the products it adds get their brand
+    from their product page's "Brand Name" line (one page each, ~48 per run).
  3. stock: In Stock, same price cutting, no brand filter -> the leaf's in-stock product ids.
 Every slice's cards are checked against its exact count (one retry, then WARN), every leaf's
 products against the leaf's count.
@@ -83,7 +88,8 @@ the line under the title (the product page's "Model:"), product-price.
   description: None (only on the product page: one more page per product);
   condition: empty (not shown); url: https://storeusa.owl360it.com/products/<slug>-<number>.
 listed = the sum of the leaf categories' exact counts (no product sat in two leaves on
-2026-10-20: 49,077 unique = 49,077 listed, 53 leaves, 12,559 in stock, ~33 min with 3 workers).
+2026-10-20: 49,077 unique = 49,077 listed, 53 leaves, 12,559 in stock, ~33 min with 3 workers;
+2026-11-30, paged by 60: 49,620 = 49,620 listed, 65 leaves, 12,451 in stock, ~59 min).
 
 Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
@@ -103,7 +109,8 @@ SITE = "owl360it"
 BASE = "https://storeusa.owl360it.com"
 ROOTS = ["/find/storage", "/find/networking", "/find/computers/servers",
          "/find/computers/components", "/find/computers/computer-systems"]
-SLICE = 1000                   # most cards the server returns in one request
+SLICE = 1000                   # most products in one slice (paged; else cut by price)
+PAGE = 60                      # most cards the server returns in one request (since ~2026-11-25)
 MAX_PRICE = "79228162514264337593543950335"   # the site's own open upper end (.NET decimal max)
 TOP = 10_000_000.0             # upper end used when cutting a price range
 WORKERS = 3
@@ -172,14 +179,14 @@ def get(path):
     return retrying(path, call)
 
 
-def search(cat, size, instock=False, brand=None, price=None):
+def search(cat, size, instock=False, brand=None, price=None, page=1):
     """The result panel HTML for one /search/refresh call (the page's own state model)."""
     filters = []
     if brand:
         filters.append({"Type": "Brand", "Key": "brands", "Value": brand})
     if price:
         filters.append({"Type": "Price", "Key": "price", "Value": price})
-    model = {"Title": None, "PageMetaTitle": None, "Children": [], "Page": 1, "PageSize": size,
+    model = {"Title": None, "PageMetaTitle": None, "Children": [], "Page": page, "PageSize": size,
              "Query": "", "BrandID": None, "CategoryID": cat, "IncludeInStockOnly": instock,
              "IncludeVisibleOnly": True, "SortDisplayName": "Lowest Price", "SortBy": 1,
              "SortOrder": 1, "Filters": filters, "ShowAllFilters": False, "ResultTitle": None}
@@ -194,7 +201,8 @@ def search(cat, size, instock=False, brand=None, price=None):
         if data.get("success") is not True:
             raise ValueError(f"search not successful: {str(data)[:200]}")
         return data.get("html") or ""
-    return retrying(f"search cat={cat} brand={brand} price={price} instock={instock}", call)
+    return retrying(f"search cat={cat} brand={brand} price={price} instock={instock} "
+                    f"page={page}", call)
 
 
 def exact_count(html_):
@@ -257,28 +265,46 @@ def price_value(lo, hi):
     return f"{lo:.3f} - {hi_s}"
 
 
+def read_slice(cat, count, instock, brand, price):
+    """{product number: card} of a slice of `count` products, PAGE cards a request (Lowest
+    Price, the one order whose paging neither repeats nor skips products)."""
+    found = {}
+    for page in range(1, math.ceil(count / PAGE) + 1):
+        found.update(parse_cards(search(cat, PAGE, instock, brand, price, page)))
+    return found
+
+
 def collect(cat, count, instock=False, brand=None, lo=None, hi=None, depth=0):
     """{product number: card} of one slice (leaf + optional brand + optional price range) whose
-    exact count is known: one PageSize=1000 request when it fits, else cut by price."""
+    exact count is known: read in pages when it holds at most SLICE products, else cut by price.
+    A slice of more than one page that still comes up short after a second read is cut too."""
     price = price_value(lo, hi) if lo is not None else None
     if count == 0:
         return {}
+    found = {}
     if count <= SLICE:
         for attempt in (1, 2):
-            found = parse_cards(search(cat, SLICE, instock, brand, price))
-            if len(found) == count:
+            found.update(read_slice(cat, count, instock, brand, price))
+            if len(found) >= count:
                 return found
             if attempt == 1:
                 count = exact_count(search(cat, 1, instock, brand, price))  # it may have moved
-        warn_once(("short", cat, brand, price, instock),
-                  f"cat {cat} brand {brand} price {price} instock {instock}: "
-                  f"{len(found)} cards for {count} products")
-        return found
+        short = (f"cat {cat} brand {brand} price {price} instock {instock}: "
+                 f"{len(found)} cards for {count} products")
+        if count <= PAGE or depth > 40:
+            warn_once(("short", cat, brand, price, instock), short)
+            return found
+        try:
+            cut(*((0.0, TOP) if lo is None else (lo, hi)))
+        except RuntimeError:              # one price only: nothing left to cut
+            warn_once(("short", cat, brand, price, instock), short)
+            return found
+        print(f"{short}; cutting it by price", flush=True)
     if depth > 40:
         raise RuntimeError(f"cat {cat} brand {brand}: cannot cut {count} products under {SLICE}")
     lo, hi = (0.0, TOP) if lo is None else (lo, hi)
     mid = cut(lo, hi)
-    out = {}
+    out = dict(found)
     for a, b in ((lo, mid), (mid, hi)):
         n = exact_count(search(cat, 1, instock, brand, price_value(a, b)))
         out.update(collect(cat, n, instock, brand, a, b, depth + 1))
