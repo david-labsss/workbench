@@ -62,15 +62,39 @@ CONDITIONS = [
 ]
 
 
+# Image fields the store can't resolve for some products (avoira since late October 2026: e.g.
+# NOK150CF in the 0-3.91 GBP slice answers "Internal server error" at
+# products.items.N.image.url, every time). GraphQL then sends that one field as null and the
+# rest of the page in full, so such a page is kept: only that product's image is missing.
+IMAGE_FIELDS = {"image", "small_image"}
+image_errors = 0     # how many image fields the store failed to resolve this run
+
+
+def image_only(errors):
+    """True when every error is a product image field the store failed to resolve."""
+    for e in errors:
+        path = e.get("path") or []
+        if not (len(path) == 5 and path[:2] == ["products", "items"] and isinstance(path[2], int)
+                and path[3] in IMAGE_FIELDS and path[4] == "url"):
+            return False
+    return True
+
+
 # ---------------------------------------------------------------- GraphQL
 def gql(query):
     """Run one GraphQL request. Any error raises (a failed request must never look like
-    "no more products": Magento answers some errors with HTTP 200 + an errors key)."""
+    "no more products": Magento answers some errors with HTTP 200 + an errors key), except a
+    product image the store can't resolve (IMAGE_FIELDS): that page is kept without the image."""
+    global image_errors
     for attempt in range(1, 5):
         try:
             r = http.session().post(GRAPHQL, json={"query": query}, timeout=120)
             body = r.json()
-            if r.status_code == 200 and body.get("data") and not body.get("errors"):
+            errors = body.get("errors")
+            if r.status_code == 200 and body.get("data") and not errors:
+                return body["data"]
+            if r.status_code == 200 and body.get("data") and errors and image_only(errors):
+                image_errors += len(errors)
                 return body["data"]
             raise RuntimeError(f"HTTP {r.status_code}: {str(body.get('errors') or body)[:300]}")
         except Exception as e:  # noqa: BLE001 - retry transient failures, then give up loudly

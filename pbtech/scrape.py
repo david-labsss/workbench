@@ -10,21 +10,28 @@ carries a clean schema.org Product JSON-LD block (name, sku, mpn, brand, price, 
   -> each product page -> parse the Product JSON-LD (price from the <... data-price> attr as a
   fallback when the JSON-LD has none, e.g. "call for price" products).
 
-www.pbtech.com still fronts Cloudflare, which occasionally answers a request with a "Just a
-moment..." interstitial (HTTP 403). It clears on retry with the same cookie-bearing session, so
-get() retries those; a product that keeps failing is tried again in a second pass and otherwise
-dropped (runner.py refuses to save a snapshot that falls short of the sitemap count).
+www.pbtech.com fronts Cloudflare. Since late October it answers python-requests with a "Just a
+moment..." challenge (HTTP 403, cf-mitigated: challenge) on every page, from GitHub's runners and
+from a home PC alike, while the same pages load for a browser's TLS fingerprint (checked
+2026-11-30 from a home PC: requests 403, curl_cffi impersonating Chrome 200 on the sitemaps and
+60 of 60 product pages at 6 at a time). So every request goes through curl_cffi with Chrome
+impersonation (one session per thread, keeping Cloudflare's cookies), as ciscotransceivers does
+from GitHub. An occasional challenge is still retried; a product that keeps failing is tried
+again in a second pass and otherwise dropped (runner.py refuses to save a snapshot that falls
+short of the sitemap count).
 
 Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
 import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from bs4 import BeautifulSoup
+from curl_cffi import requests as cffi
 
-from common import http, runner, schema
+from common import runner, schema
 
 SITE = "pbtech"
 BASE = "https://www.pbtech.com"
@@ -38,20 +45,42 @@ LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>")
 SKU_RE = re.compile(r"/product/([^/]+)/")
 LDJSON_RE = re.compile(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.S | re.I)
 CHALLENGE = ("just a moment", "challenge-platform", "cf-browser-verification", "attention required")
+RETRY_STATUS = {429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
+IMPERSONATE = "chrome"      # curl_cffi's latest Chrome fingerprint
+
+_local = threading.local()
+
+
+def session():
+    """One curl_cffi session per thread (keeps Cloudflare's cookies between requests)."""
+    s = getattr(_local, "session", None)
+    if s is None:
+        s = _local.session = cffi.Session(impersonate=IMPERSONATE)
+    return s
 
 
 def get(url):
-    """Page text, or None for a 404. Retries the Cloudflare interstitial (HTTP 403 / challenge
-    HTML), which clears once the session holds a clearance cookie."""
+    """Page text, or None for a 404. Retries a Cloudflare challenge (HTTP 403 / challenge HTML),
+    429 / 5xx answers and dropped connections, waiting a little longer each time."""
     last = ""
     for i in range(TRIES):
-        r = http.session().get(url, timeout=90)
+        try:
+            r = session().get(url, timeout=90)
+        except cffi.RequestsError as e:      # timeout, reset, a body cut off part-way
+            last = f"{type(e).__name__}: {e}"[:200]
+            time.sleep(3 * (i + 1))
+            continue
         if r.status_code == 404:
             return None
         body = r.text
         if r.status_code == 403 or any(c in body[:2000].lower() for c in CHALLENGE):
             last = f"HTTP {r.status_code} Cloudflare challenge"
             time.sleep(1.5 * (i + 1))
+            continue
+        if r.status_code in RETRY_STATUS:
+            last = f"HTTP {r.status_code}"
+            wait = r.headers.get("Retry-After") or ""
+            time.sleep(min(int(wait), 120) if wait.isdigit() else 5 * (i + 1))
             continue
         r.raise_for_status()
         return body

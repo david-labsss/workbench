@@ -2,9 +2,20 @@
 only its server, storage and networking categories, every run's full snapshot appended to Postgres.
 
 The storefront GraphQL API (/graphql) is open to the public token in the home page HTML (see
-common/bigcommerce.py; the token's cors origin is the www host). Instead of paging the whole
-store, the chosen categories are read with site.search.searchProducts(filters: {categoryEntityIds,
-searchSubCategories: true, hideOutOfStock: false}), 50 products a page by cursor. One search never
+common/bigcommerce.py). Since late October www.ipsecuritydepot.com sits behind the store's own
+Cloudflare, which answers every request but robots.txt with a 403 "Attention Required!" block
+(from GitHub's runners and from a home PC alike), so the home page and /graphql are read from the
+store's permanent BigCommerce address, store-j1idkp65fd.mybigcommerce.com (API_BASE): BigCommerce
+serves that host itself (192.200.160.x, "Via: 1.1 google", like the other BigCommerce stores
+here), outside the store's Cloudflare zone. Its home page carries a token for its own origin
+(cors = the permanent host), so that host is sent as the Origin. Product URLs are still the www
+ones. (The hash is in every product photo URL: cdn11.bigcommerce.com/s-j1idkp65fd/...)
+On 2026-11-30 (dry run from a home PC) this gave 34,245 products, every search its full
+totalItems, and 3 of 3 prices matched the rendered product pages.
+
+Instead of paging the whole store, the chosen categories are read with
+site.search.searchProducts(filters: {categoryEntityIds, searchSubCategories: true,
+hideOutOfStock: false}), 50 products a page by cursor. One search never
 returns more than 10,000 results (totalItems then says 10000), so a category that reaches that is
 split into price ranges (filters.price {minPrice, maxPrice}), bisected until each range is under
 the cap. Splitting by subcategory does not work here: the store files every product in the parent
@@ -56,7 +67,8 @@ import requests
 from common import bigcommerce, http, runner, schema
 
 SITE = "ipsecuritydepot"
-BASE = "https://www.ipsecuritydepot.com"
+BASE = "https://www.ipsecuritydepot.com"                 # product URLs
+API_BASE = "https://store-j1idkp65fd.mybigcommerce.com"  # token + GraphQL (www is blocked)
 CATEGORIES = [692, 694, 696, 695, 697, 699, 208, 744, 592, 896, 1209, 1293, 353]
 CAP = 10000            # searchProducts never returns more results than this
 PAGE = 50
@@ -84,19 +96,29 @@ SEARCH_QUERY = """query($cats: [Int!], $price: PriceSearchFilterInput, $first: I
 
 class Api:
     def __init__(self):
-        self.headers = {"Authorization": f"Bearer {bigcommerce.token(BASE)}", "Origin": BASE,
+        self.headers = {"Authorization": f"Bearer {bigcommerce.token(API_BASE)}",
+                        "Origin": API_BASE,
                         "Content-Type": "application/json"}
 
     def query(self, query, variables=None):
         """A failed request or GraphQL error raises: it must never look like an empty page.
         A response the server cuts off part-way is tried again a few times first (requests does
-        not retry those; one ended a run early on 2026-10-20)."""
+        not retry those; one ended a run early on 2026-10-20), and so is BigCommerce's
+        "Failed to retrieve resource. Please try again later." GraphQL error (one ended a test
+        run on 2026-11-30)."""
         for attempt in range(1, TRIES + 1):
             try:
-                r = http.session().post(BASE + "/graphql", headers=self.headers, timeout=90,
+                r = http.session().post(API_BASE + "/graphql", headers=self.headers, timeout=90,
                                         json={"query": query, "variables": variables or {}})
                 r.raise_for_status()
                 data = r.json()
+                errors = data.get("errors") or []
+                if errors and attempt < TRIES and any(
+                        "try again later" in str(e.get("message", "")).lower() for e in errors):
+                    print(f"WARN GraphQL error: {errors[0].get('message')}, retrying in "
+                          f"{RETRY_PAUSE}s", flush=True)
+                    time.sleep(RETRY_PAUSE)
+                    continue
                 break
             except (requests.ConnectionError, requests.Timeout,
                     requests.exceptions.ChunkedEncodingError) as e:
