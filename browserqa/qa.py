@@ -41,21 +41,25 @@ SAMPLE = int(os.getenv("QA_SAMPLE") or 25)  # QA_SAMPLE: fewer only for trying i
 # Shahzaib's brief 2026-12-01 (R4): a site the US IT price job could NOT READ in its last live check
 # (most of its failed sample: HTTP 403/429, "site blocks automated requests", a challenge page) gets
 # 150 products a day, so the job can trust it from this QA (it needs 100+ qa_checks rows in 72 h,
-# 95%+ matching). The list comes from the job's own tables (pricing_site_checks / _items).
+# 95%+ matching). The list comes from the job's own tables (pricing_site_checks / _items): each site's
+# most recent check in the last 7 days (the job checks a site only on days it has planned items, so a
+# day without one must not drop the site back to 25; review 2026-12-01).
 UNREADABLE_SAMPLE = 150
 UNREADABLE_SHARE = 0.8
 # The brief's list of 2026-12-01, used only when the job's tables can't be read (no grant yet)
 UNREADABLE_FALLBACK = {"bulkdevices", "memoryclearance", "insidesystems", "officecrave", "directdial",
                        "pcserverandparts", "thinkmate", "staples"}
 UNREADABLE_SQL = r"""
-WITH last AS (SELECT max(run_date) AS d FROM pricing_site_checks),
+WITH last AS (SELECT DISTINCT ON (site) site, run_date, used FROM pricing_site_checks
+              WHERE run_date >= current_date - 7 AND site NOT LIKE 'quote:%%'
+              ORDER BY site, run_date DESC, saved_at DESC),
      f AS (SELECT i.site, count(*) AS failed,
                   count(*) FILTER (WHERE i.issues ~* '(HTTP (403|429))|blocks automated|challenge|cannot check') AS unread
-           FROM pricing_site_check_items i, last
-           WHERE i.run_date = last.d AND i.result = 'FAIL' AND i.site NOT LIKE 'quote:%%'
+           FROM pricing_site_check_items i JOIN last l ON l.site = i.site AND l.run_date = i.run_date
+           WHERE i.result = 'FAIL'
            GROUP BY 1)
-SELECT c.site FROM pricing_site_checks c JOIN last ON c.run_date = last.d JOIN f ON f.site = c.site
-WHERE NOT c.used AND f.failed > 0 AND f.unread >= %s * f.failed
+SELECT l.site FROM last l JOIN f ON f.site = l.site
+WHERE NOT l.used AND f.failed > 0 AND f.unread >= %s * f.failed
 """
 MAX_MISMATCH = 0.1
 MIN_CHECKED = 10
