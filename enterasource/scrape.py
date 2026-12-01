@@ -214,6 +214,8 @@ def parse(page, url, scraped_at):
     regular = None
     if old and final:
         tail = page[old.end():old.end() + 3000]
+        nxt = tail.find("data-price-box=")       # stop at the next product's price box
+        tail = tail[:nxt] if nxt >= 0 else tail
         om = re.search(r'data-price-amount="([^"]+)"\s+data-price-type="oldPrice"', tail)
         regular = money(om.group(1)) if om else None
 
@@ -254,21 +256,31 @@ def parse(page, url, scraped_at):
 
 
 def product(url, scraped_at):
-    """("ok", pid, row) / ("gone", reason) / ("failed", error) for one product page."""
-    try:
-        r = fetch(url)
-    except requests.HTTPError as e:
-        status = e.response.status_code if e.response is not None else None
-        if status in (404, 410):
-            return ("gone", f"HTTP {status}")
-        return ("failed", f"HTTP {status}")
-    except requests.RequestException as e:
-        return ("failed", f"{type(e).__name__}: {e}")
-    final = norm(r.url)
-    parsed = parse(r.text, final, scraped_at)
-    if parsed is None:
-        return ("gone", f"no product on {final}")
-    return ("ok",) + parsed
+    """("ok", pid, row) / ("gone", reason) / ("failed", error) for one product page.
+
+    "gone" only for a 404/410 or a redirect to another address. A page that stays on the
+    product's own address but has no product form (a soft block or maintenance page) is read
+    once more and then counted as "failed", so it stays in the listed count and the run's
+    checks refuse to save instead of delisting the product."""
+    for attempt in (1, 2):
+        try:
+            r = fetch(url)
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            if status in (404, 410):
+                return ("gone", f"HTTP {status}")
+            return ("failed", f"HTTP {status}")
+        except requests.RequestException as e:
+            return ("failed", f"{type(e).__name__}: {e}")
+        final = norm(r.url)
+        parsed = parse(r.text, final, scraped_at)
+        if parsed is not None:
+            return ("ok",) + parsed
+        if final != norm(url):
+            return ("gone", f"no product on {final}")
+        if attempt == 1:
+            time.sleep(5)
+    return ("failed", f"no product form on its own address {final} (soft block?)")
 
 
 # ---------------------------------------------------------------- run
@@ -319,4 +331,5 @@ def scrape(limit, scraped_at):
 
 
 if __name__ == "__main__":
-    runner.run(SITE, scrape)
+    # Second guard: a full run must reach 90% of the last saved run's products.
+    runner.run(SITE, scrape, min_of_previous=0.9)
