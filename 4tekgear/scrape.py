@@ -104,19 +104,40 @@ def count(f):
     return gql(products_query(f, 1, 1, "id"))["products"]["total_count"]
 
 
+def page_items(f, page, expect):
+    """One page of f. From GitHub's runners the store sometimes answers a page short or empty
+    (11-30: 98%, 12-01: 89% of the catalogue; from home every page is full), so a page with
+    fewer than `expect` items is asked again, up to 3 times."""
+    for attempt in range(1, 4):
+        items = gql(products_query(f, PAGE, page, PRODUCT_FIELDS))["products"]["items"]
+        if len(items) >= expect:
+            return items
+        print(f"WARN page {page} of {gql_filter(f)}: {len(items)} items, expected {expect} "
+              f"(try {attempt} of 3)", flush=True)
+        time.sleep(5 * attempt)
+    return items
+
+
 def page_all(f, seen, scraped_at, mfr, limit):
-    """Page every product matching f (up to the cap) into `seen`."""
+    """Page every product matching f (up to the cap) into `seen`. An empty page no longer ends
+    the slice: every page up to the count is read."""
     total = count(f)
     if total == 0:
         return
     pages = min(math.ceil(total / PAGE), MAX_PAGE)
+    got = set()
     for page in range(1, pages + 1):
-        items = gql(products_query(f, PAGE, page, PRODUCT_FIELDS))["products"]["items"]
+        expect = min(PAGE, min(total, CAP) - (page - 1) * PAGE)
+        items = page_items(f, page, expect)
         for it in items:
+            got.add(str(it.get("id")))
             add_item(it, seen, scraped_at, mfr)
-        if not items or (limit and len(seen) >= limit):
-            break
+        if limit and len(seen) >= limit:
+            return
         time.sleep(DELAY)
+    if len(got) < min(total, CAP):
+        print(f"WARN slice {gql_filter(f)}: {len(got)} of {total} products after retries",
+              flush=True)
 
 
 # ---------------------------------------------------------------- splitting under the cap
