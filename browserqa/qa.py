@@ -9,7 +9,8 @@ goharddrive, bulkdevices, 4tekgear, pbtech, wearesync), and pages that draw thei
 scrapers, and read as a buyer sees it.
 
 The same rules as the dashboard's QA (src/lib/qa.ts there):
-  - 25 random products of the site's newest saved full run
+  - 25 random products of the site's newest saved full run (150 for a site the US IT price job
+    could not read in its last live check: Shahzaib's brief 2026-12-01, R4)
   - the price: the page's JSON-LD offer (the one with the product's SKU, if it lists several),
     else its price meta tags, else its first visible price; a product saved without a price
     whose page asks for a quote matches (insidesystems: its Store API, see STORE_API)
@@ -36,7 +37,26 @@ from common import db
 # The dashboard's QA leaves these out (NO_LIVE_CHECK in its src/lib/qa-sites.ts): keep the two lists alike.
 SITES = ["naddod", "staples", "avoira", "serverbasket", "uptimumtech", "stor3d", "directdial", "insidesystems",
          "directhardwaresupply", "goharddrive", "bulkdevices", "4tekgear", "pbtech", "wearesync"]
-SAMPLE = int(os.getenv("QA_SAMPLE") or 25)  # fewer only for trying it out
+SAMPLE = int(os.getenv("QA_SAMPLE") or 25)  # QA_SAMPLE: fewer only for trying it out (then every site gets it)
+# Shahzaib's brief 2026-12-01 (R4): a site the US IT price job could NOT READ in its last live check
+# (most of its failed sample: HTTP 403/429, "site blocks automated requests", a challenge page) gets
+# 150 products a day, so the job can trust it from this QA (it needs 100+ qa_checks rows in 72 h,
+# 95%+ matching). The list comes from the job's own tables (pricing_site_checks / _items).
+UNREADABLE_SAMPLE = 150
+UNREADABLE_SHARE = 0.8
+# The brief's list of 2026-12-01, used only when the job's tables can't be read (no grant yet)
+UNREADABLE_FALLBACK = {"bulkdevices", "memoryclearance", "insidesystems", "officecrave", "directdial",
+                       "pcserverandparts", "thinkmate", "staples"}
+UNREADABLE_SQL = r"""
+WITH last AS (SELECT max(run_date) AS d FROM pricing_site_checks),
+     f AS (SELECT i.site, count(*) AS failed,
+                  count(*) FILTER (WHERE i.issues ~* '(HTTP (403|429))|blocks automated|challenge|cannot check') AS unread
+           FROM pricing_site_check_items i, last
+           WHERE i.run_date = last.d AND i.result = 'FAIL' AND i.site NOT LIKE 'quote:%%'
+           GROUP BY 1)
+SELECT c.site FROM pricing_site_checks c JOIN last ON c.run_date = last.d JOIN f ON f.site = c.site
+WHERE NOT c.used AND f.failed > 0 AND f.unread >= %s * f.failed
+"""
 MAX_MISMATCH = 0.1
 MIN_CHECKED = 10
 BLOCKED_STOP = 5
@@ -303,8 +323,25 @@ def status_of(results):
     return "passed" if mismatched / checked <= MAX_MISMATCH else "failed"
 
 
-def sample_of(conn, site):
-    """The site's newest saved full run and 25 random products of it, or (None, [])."""
+def host_site(host, sites):
+    """The scraper site key for a host the price job names ("bulkdevices.com", "shop.wearesync.co.uk")."""
+    labels = host.lower().removeprefix("www.").split(".")
+    return next((s for s in sites if s in labels), None)
+
+
+def unreadable_sites(conn, sites):
+    """The sites (of `sites`) the price job could not read in its last live check (see UNREADABLE_SQL)."""
+    try:
+        with conn.transaction():
+            hosts = [r[0] for r in conn.execute(UNREADABLE_SQL, (UNREADABLE_SHARE,))]
+    except psycopg.Error as e:
+        print(f"price job's site checks not readable ({type(e).__name__}): using the 2026-12-01 list", flush=True)
+        return {s for s in sites if s in UNREADABLE_FALLBACK}
+    return {k for k in (host_site(h, sites) for h in hosts) if k}
+
+
+def sample_of(conn, site, size=SAMPLE):
+    """The site's newest saved full run and `size` random products of it, or (None, [])."""
     last = conn.execute("SELECT run_id FROM scrape_runs WHERE site = %s AND full_run AND status = 'saved' "
                         "ORDER BY logged_at DESC LIMIT 1", (site,)).fetchone()
     if not last:
@@ -314,7 +351,7 @@ def sample_of(conn, site):
     cur = conn.execute(
         "SELECT p.product_id, p.sku, p.part_number, p.url, p.price, p.available "
         "FROM products p JOIN master_sync m ON m.website = p.website AND m.run_id = %s "
-        "WHERE p.website = %s AND p.listed ORDER BY random() LIMIT %s", (last[0], site, SAMPLE))
+        "WHERE p.website = %s AND p.listed ORDER BY random() LIMIT %s", (last[0], site, size))
     names = [c.name for c in cur.description]
     sample = [dict(zip(names, r)) for r in cur]
     return last[0], sample
@@ -371,7 +408,11 @@ def check_site(browser, site, run_id, sample):
 def main():
     sites = [s.strip() for s in (os.getenv("QA_SITES") or ",".join(SITES)).split(",") if s.strip()]
     with db.connect() as conn:
-        samples = {site: sample_of(conn, site) for site in sites}
+        bigger = set() if os.getenv("QA_SAMPLE") else unreadable_sites(conn, sites)
+        if bigger:
+            print(f"{UNREADABLE_SAMPLE} products for the sites the price job could not read: {', '.join(sorted(bigger))}",
+                  flush=True)
+        samples = {site: sample_of(conn, site, UNREADABLE_SAMPLE if site in bigger else SAMPLE) for site in sites}
     # QA_HEADFUL=1: a visible Chrome window (on GitHub inside xvfb), which some bot walls let
     # through where a headless one isn't; off-screen on a desktop.
     headful = bool(os.getenv("QA_HEADFUL"))

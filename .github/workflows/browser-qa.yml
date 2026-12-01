@@ -52,7 +52,7 @@ jobs:
     needs: once
     if: needs.once.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180   # 150 products for the sites the price job can't read (~90 min, 2026-12-01)
     steps:
       - uses: actions/checkout@v4
 
