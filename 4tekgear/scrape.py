@@ -107,37 +107,53 @@ def count(f):
 def page_items(f, page, expect):
     """One page of f. From GitHub's runners the store sometimes answers a page short or empty
     (11-30: 98%, 12-01: 89% of the catalogue; from home every page is full), so a page with
-    fewer than `expect` items is asked again, up to 3 times."""
+    fewer than `expect` items is asked again, up to 3 times. The items of EVERY try are
+    returned (add_item drops repeats), so a later, shorter answer never loses items."""
+    out = []
     for attempt in range(1, 4):
         items = gql(products_query(f, PAGE, page, PRODUCT_FIELDS))["products"]["items"]
+        out.extend(items)
         if len(items) >= expect:
-            return items
+            return out
         print(f"WARN page {page} of {gql_filter(f)}: {len(items)} items, expected {expect} "
               f"(try {attempt} of 3)", flush=True)
         time.sleep(5 * attempt)
-    return items
+    return out
 
 
-def page_all(f, seen, scraped_at, mfr, limit):
-    """Page every product matching f (up to the cap) into `seen`. An empty page no longer ends
-    the slice: every page up to the count is read."""
-    total = count(f)
-    if total == 0:
-        return
+def read_slice(f, total, got, seen, scraped_at, mfr, limit):
+    """One pass over every page of f (up to the count). True when the test limit is reached."""
     pages = min(math.ceil(total / PAGE), MAX_PAGE)
-    got = set()
     for page in range(1, pages + 1):
         expect = min(PAGE, min(total, CAP) - (page - 1) * PAGE)
-        items = page_items(f, page, expect)
-        for it in items:
+        for it in page_items(f, page, expect):
             got.add(str(it.get("id")))
             add_item(it, seen, scraped_at, mfr)
         if limit and len(seen) >= limit:
-            return
+            return True
         time.sleep(DELAY)
-    if len(got) < min(total, CAP):
-        print(f"WARN slice {gql_filter(f)}: {len(got)} of {total} products after retries",
+    return False
+
+
+def page_all(f, seen, scraped_at, mfr, limit):
+    """Page every product matching f (up to the cap) into `seen`. An empty page never ends the
+    slice. If the pass still has fewer distinct products than the count (short pages, or an
+    unstable order repeating products across pages), the slice is read once more."""
+    total = count(f)
+    if total == 0:
+        return
+    want = min(total, CAP)
+    got = set()
+    if read_slice(f, total, got, seen, scraped_at, mfr, limit):
+        return
+    if len(got) < want:
+        print(f"WARN slice {gql_filter(f)}: {len(got)} of {total} products; reading it again",
               flush=True)
+        if read_slice(f, total, got, seen, scraped_at, mfr, limit):
+            return
+        if len(got) < want:
+            print(f"WARN slice {gql_filter(f)}: still {len(got)} of {total} after 2 passes",
+                  flush=True)
 
 
 # ---------------------------------------------------------------- splitting under the cap
