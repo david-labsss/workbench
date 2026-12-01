@@ -10,9 +10,11 @@ render only the product view (~27 KB). 16 pages are read at a time: the store an
 
 Each product view gives the product id (the add-to-cart form), title, brand, SKU (= the part
 number), condition, MPN / UPC when filled, price, the struck-through "Was" / MSRP price, the
-stock count when the store shows it, and the buy button ("Add to Cart" / "Pre-Order" = in
-stock, "Out of stock" otherwise). The number of products to check against is the product count
-of the store's sitemap.
+stock count when the store shows it, and whether it is in stock. The buy button says "Add to
+Cart" even on sold-out products, so in stock = an "Add to Cart" / "Pre-Order" button and no
+"Out of stock" message (#alertBox-message-text) and no stock count of 0 (checked 2026-12-01
+against the full page's own "instock" flag). The number of products to check against is the
+product count of the store's sitemap.
 
 Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
@@ -95,7 +97,10 @@ def parse(url, html, scraped_at):
         money(soup.select_one("[data-product-non-sale-price-with-tax], "
                               "[data-product-non-sale-price-without-tax]"))) if x), default=None)
     sku = details.get("sku", "")
-    in_stock = bool(button) and (button.get("value") or "").lower().startswith(IN_STOCK_BUTTONS)
+    alert = soup.select_one("#alertBox-message-text")
+    sold_out = "out of stock" in clean(alert.get_text()).lower() if alert else False
+    in_stock = (bool(button) and (button.get("value") or "").lower().startswith(IN_STOCK_BUTTONS)
+                and not sold_out and stock_text != "0")
     image = soup.select_one(".productView-image img")
     image_url = (image.get("src") or image.get("data-src")) if image else ""   # cdn11 absolute url
     desc = soup.select_one("#tab-description")
