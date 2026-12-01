@@ -16,15 +16,20 @@ common/runner.py. Columns: common/schema.py.
 """
 import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from common import http, runner, schema
+from curl_cffi import requests as cffi
+
+from common import runner, schema
 
 SITE = "datafox"
 BASE = "https://pood.datafox.ee"
 WORKERS = 3
 PAGE_DELAY = 0.25          # polite pause inside each page fetch
+TRIES = 5                  # per page
+RETRY_STATUS = {403, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 
 # datafox's own URL slugs for the server / storage / networking part of the catalogue
 CATEGORIES = [
@@ -68,13 +73,44 @@ def _make_resolver(flat):
     return r
 
 
+_local = threading.local()
+
+
+def session():
+    """One curl_cffi session per thread with Chrome's TLS fingerprint. Since about 11-10 the
+    store's Cloudflare answers python-requests from GitHub's runners with 403 on the first page
+    (it still served a home PC); a browser's fingerprint is what a buyer's browser sends."""
+    s = getattr(_local, "session", None)
+    if s is None:
+        s = _local.session = cffi.Session(impersonate="chrome")
+    return s
+
+
+def get(url):
+    """Page text. Retries 403 / 429 / 5xx answers and dropped connections a few times, waiting
+    longer each time; then raises (a failed page must never look like an empty one)."""
+    last = ""
+    for i in range(TRIES):
+        try:
+            r = session().get(url, timeout=60)
+        except cffi.RequestsError as e:
+            last = f"{type(e).__name__}: {e}"[:200]
+        else:
+            if r.status_code == 200:
+                return r.text
+            last = f"HTTP {r.status_code}"
+            if r.status_code not in RETRY_STATUS:
+                break
+        time.sleep(5 * (i + 1))
+    raise RuntimeError(f"{url}: {last}")
+
+
 def fetch_catalog(cat, page):
     """The catalogue response object embedded in one category page, or raises."""
     url = f"{BASE}/en/{cat}" + (f"?page={page}" if page > 1 else "")
-    r = http.session().get(url, timeout=60)
-    r.raise_for_status()
+    text = get(url)
     time.sleep(PAGE_DELAY)
-    m = NUXT_RE.search(r.text)
+    m = NUXT_RE.search(text)
     if not m:
         raise RuntimeError(f"no __NUXT_DATA__ payload in {url}")
     flat = json.loads(m.group(1))
