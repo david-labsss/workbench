@@ -18,7 +18,7 @@ import psycopg
 
 # Sites that are legitimately empty/old -> not flagged.
 DROP = {"interlightus", "ziestech", "zones", "serversupply", "screenadnote", "hddprime",
-        "dellpartsdirect", "itmarket", "techbuyer"}
+        "dellpartsdirect", "itmarket", "techbuyer", "verticalenterprise"}
 STALE_DAYS = 2
 LOW_IMAGE = 80
 LOW_PRICE = 40

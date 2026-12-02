@@ -2,7 +2,6 @@
   "_about": "Why a live store isn't saving (checked 11-20 from its last GitHub runs). Shown in the sheet's column R as 'Not saving since <date>: <reason>' (or 'Never saved: <reason>') while the store has no saved run for 36 h; ignored once it saves again. Edit when a reason changes.",
   "avoira": "the store's data service answers 'Internal server error' (their side)",
   "itdevicesonline": "one category only 58% read, so the run is refused as partial",
-  "verticalenterprise": "no products found (the site changed)",
   "jacob": "no products found (the site changed)",
   "ipsecuritydepot": "Blocked (403 Forbidden)",
   "pbtech": "Blocked (Cloudflare)",

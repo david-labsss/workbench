@@ -3,12 +3,20 @@ products: refurbished enterprise servers, storage and components): every run's f
 appended to Postgres. Prices are in EUR.
 
 The store has no product API, so every product in /sitemap.xml (links of the form /de/<slug>) is
-read a few at a time. Each product page is server-rendered:
+read a few at a time. The sitemap's /de/ links also hold category pages (/de/komponenten/cpu/,
+always ending in "/") and info pages (/de/jobs.html): those are not products and are left out of
+the list and the listed count (12-02: 6,686 /de/ links = 6,434 products + 241 categories + 11 info
+pages; counting them made every run since 11-21 "96%" and refused). Each product page is
+server-rendered:
   * the store's article id is the hidden "products_id" input -> product_id;
   * the gross price is the single .basis_top element, shown German-formatted ("5.221,00 €");
   * the title is the <h1> and the brand is taken from its first word.
-A page without a products_id / price is a category or info page and is skipped. Configurable
-servers show their configured ("from") price; components show their fixed price.
+Configurable servers show their configured ("from") price; components show their fixed price.
+The price is the gross one (incl. 19% MwSt) the page shows as "Basispreis".
+
+A page that still fails after retries stops the run, so a failed page never looks like a product
+the store dropped; a sitemap link that answers 404 is not listed any more and is left out of the
+listed count (printed).
 
 Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
@@ -16,14 +24,17 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin
 
+import requests
 from bs4 import BeautifulSoup
 
 from common import http, runner, schema
 
 SITE = "serverschmiede"
+MAX_GONE_SHARE = 0.05   # more sitemap links answering 404 than this = the store's outage: stop
 BASE = "https://www.serverschmiede.com"
 WORKERS = 5
-PRODUCT_RE = re.compile(r"^https://www\.serverschmiede\.com/de/.+", re.I)
+# a product link is /de/<slug>: one path part, no trailing "/" (category) and no ".html" (info)
+PRODUCT_RE = re.compile(r"^https://www\.serverschmiede\.com/de/(?!.*\.html$)[^/]+$", re.I)
 EUR_RE = re.compile(r"(\d{1,3}(?:\.\d{3})*|\d+),(\d{2})")   # German "5.221,00"
 ID_RE = re.compile(r'name=["\']products_id["\']\s+value=["\'](\d+)["\']', re.I)
 OOS = ("ausverkauft", "nicht verfügbar", "nicht lieferbar", "sold out", "out of stock")
@@ -94,35 +105,61 @@ def build_row(url, html, scraped_at):
 
 
 def fetch(url):
+    """(url, html); (url, None) for a 404 (no longer listed); (url, error) when the page still
+    fails after http.get's retries."""
     try:
-        r = http.session().get(url, timeout=60)
-        if r.status_code == 404:
-            return None
-        r.raise_for_status()
-        return url, r.text
-    except Exception as e:  # noqa: BLE001 - one bad page must not stop the run
-        print(f"WARN {url}: {e}", flush=True)
-        return None
+        return url, http.get(url, tries=4, wait=10).text
+    except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code == 404:
+            return url, None
+        return url, e
+    except Exception as e:  # noqa: BLE001 - tried again below, then the run stops
+        return url, e
 
 
 def scrape(limit, scraped_at):
     urls = product_urls()
     print(f"sitemap lists {len(urls)} product URLs", flush=True)
     todo = urls[:limit] if limit else urls
-    rows, seen = [], set()
+    rows, seen, failed, gone, unread = [], set(), [], [], []
+    pid_idx = schema.PRODUCT_COLUMNS.index("product_id")
+
+    def take(url, page):
+        if isinstance(page, Exception):
+            return False
+        if page is None:
+            gone.append(url)
+            return True
+        row = build_row(url, page, scraped_at)
+        if row is None:
+            unread.append(url)
+        elif row[pid_idx] and row[pid_idx] not in seen:
+            seen.add(row[pid_idx])
+            rows.append(row)
+        return True
+
     with ThreadPoolExecutor(WORKERS) as pool:
-        for i, page in enumerate(pool.map(fetch, todo), 1):
-            if page:
-                row = build_row(page[0], page[1], scraped_at)
-                if row:
-                    pid = row[schema.PRODUCT_COLUMNS.index("product_id")]
-                    if pid and pid not in seen:
-                        seen.add(pid)
-                        rows.append(row)
+        for i, (url, page) in enumerate(pool.map(fetch, todo), 1):
+            if not take(url, page):
+                failed.append(url)
             if i % 200 == 0 or i == len(todo):
                 print(f"{i}/{len(todo)} products, {len(rows)} rows", flush=True)
-    # listed left as the product-URL count; non-product /de/ pages (few) are skipped above
-    return rows, len(urls)
+    if failed:   # one slower second pass; a page that still fails stops the run
+        print(f"{len(failed)} pages failed, trying them again", flush=True)
+        for url in failed:
+            url, page = fetch(url)
+            if not take(url, page):
+                raise RuntimeError(f"{url} failed twice: {page}")
+    for url in gone:
+        print(f"404 (no longer listed): {url}", flush=True)
+    for url in unread:
+        print(f"WARN no product found on {url}", flush=True)
+    print(f"{len(rows)} products, {len(unread)} pages without a product, "
+          f"{len(gone)} no longer listed", flush=True)
+    if len(gone) > MAX_GONE_SHARE * len(urls):   # an outage answering 404, not a delisting
+        raise RuntimeError(f"{len(gone)} of {len(urls)} sitemap links answer 404: more than "
+                           f"{MAX_GONE_SHARE:.0%}, the run stops (never saved short)")
+    return rows, len(urls) - len(gone)
 
 
 if __name__ == "__main__":
