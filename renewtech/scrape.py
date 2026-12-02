@@ -1,64 +1,40 @@
-"""Scrape renewtech.com (RenewTech, Magento 2 store, refurbished servers / storage / components):
-every run's full snapshot appended to Postgres.
+"""Scrape renewtech.com (Renewtech, Danish store for refurbished servers / storage / networking /
+parts, Magento 2 with the Hyva theme): every run's full snapshot appended to Postgres.
 
-Prices are assumed to be in EUR and stored as-is. RenewTech is an EU reseller; the currency could
-not be confirmed from here because www.renewtech.com returns a plain nginx 403 to our scraping IP
-(an IP/geo firewall block, not a JS challenge). The scraper logs the priceCurrency it actually
-finds on the first product (JSON-LD offer / itemprop / Open Graph), so a US run can confirm the
-assumption.
+2026-12-02 rewrite. The old version read every product page from the sitemap (90,098 pages): more
+than GitHub's 6 hours, so no run ever saved. The store's category pages load their product list
+from its own JSON service ("Nexus": GET /nexus/api/products), 100 products per call, with:
+  id (Magento entity id) = product_id, sku (the maker's part number), name, product_brand, price,
+  regular_price (the old price when it is higher), is_salable, condition_value, product_url,
+  list_image, is_configurator.
+The price there is the price the product page shows (checked on 5 product pages 12-02, the
+configurable systems' "from" price too). Prices are euros: currency=EUR is asked for and every
+answer is checked for it. Price 0 = no price on the product page (configure-to-order systems,
+quote items): saved with no price.
 
-The robots-clean sitemap path is used (no product API assumed): robots.txt -> Sitemap: lines, or
-/sitemap.xml by default. A Magento sitemap is usually an index of child sitemaps; the product
-sitemaps (loc contains "product") are followed when present, otherwise every child sitemap is
-followed. Child sitemaps may be gzipped. Each product page is read a few at a time and mapped from
-its Product JSON-LD when present, falling back to Magento's own markup:
-  * product id   - the add-to-cart form's hidden "product" input, or an inline current_product_id,
-                   or data-product-id (stable Magento entity id); falls back to the SKU, then the
-                   last URL segment;
-  * sku / part#  - JSON-LD sku / mpn, or the [itemprop=sku] / .product.attribute.sku value;
-  * title        - JSON-LD name or the h1 page title;
-  * price        - JSON-LD offer price, or the price box's data-price-amount (finalPrice), which is
-                   always a machine dot-decimal; the oldPrice amount becomes compare_at_price;
-  * availability - JSON-LD availability, or the stock markup / add-to-cart button.
-A page that is not a product page (no catalog-product-view body class, no Product JSON-LD and no
-add-to-cart form) is a category / CMS page and is skipped.
-
-If the store turns out to expose Magento GraphQL (/graphql) from a US IP, the avoira / teqex idiom
-(POST /graphql, split by price under the 10k cap) would be a cleaner path; the sitemap path here is
-the safer default because it is robots-clean and needs no attributes we cannot confirm.
-
-NOTE: untested locally - renewtech.com 403s our IP from Pakistan, so this has only been
-py_compile-checked here; the parent smoke-tests it on the US GitHub runner.
+One list stops at 100 pages (10,000 products: pages past 100 repeat page 100), so the whole
+catalogue (category 2, the store's root: 78,245 products on 12-02) is read in price bands, each
+split in half until it holds at most 10,000. The filter includes both ends, so a product on a
+band's edge comes twice and is kept once. A band of one price with more than 10,000 products
+(price 0: 11,467 on 12-02) is read sorted by name both ways (10,000 + 10,000). A band that gives
+fewer different products than it says it holds is logged (WARN); the runner refuses a run under
+98% of the root count. 5 products of the root count (12-02) have no price at all, so no price band
+holds them: they are not read.
 
 Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
-import gzip
-import json
-import re
+import math
 from concurrent.futures import ThreadPoolExecutor
-
-from bs4 import BeautifulSoup
 
 from common import http, runner, schema
 
 SITE = "renewtech"
 BASE = "https://www.renewtech.com"
-WORKERS = 5
-CONDITIONS = {"newcondition": "New", "usedcondition": "Used",
-              "refurbishedcondition": "Refurbished", "damagedcondition": "Damaged"}
-OOS_WORDS = ("out of stock", "out-of-stock", "sold out", "nicht verfügbar", "ausverkauft",
-             "notify me", "unavailable")
-# Magento entity id on a product page: the add-to-cart form input, an inline JS id, or a data attr.
-ID_RES = [
-    re.compile(r'name=["\']product["\']\s+value=["\'](\d+)["\']', re.I),
-    re.compile(r'value=["\'](\d+)["\']\s+name=["\']product["\']', re.I),
-    re.compile(r'"current_product_id"\s*:\s*"?(\d+)"?', re.I),
-    re.compile(r'data-product-id=["\'](\d+)["\']', re.I),
-]
-
-
-def clean(text):
-    return re.sub(r"\s+", " ", (text or "").replace("\xa0", " ")).strip()
+API = f"{BASE}/nexus/api/products"
+ROOT_CAT = "2"          # the store's root category: every product listed in the shop
+PAGE = 100              # the service's largest page (asking more still gives 100)
+WINDOW = 100 * PAGE     # products one list can reach
+WORKERS = 4
 
 
 def to_float(v):
@@ -68,217 +44,111 @@ def to_float(v):
         return None
 
 
-def _locs(xml):
-    return re.findall(r"<loc>([^<]+)</loc>", xml)
+def amount(x):
+    """A price-filter end as the store's own filter writes it: 84001, 0.65."""
+    return f"{x:.2f}".rstrip("0").rstrip(".")
 
 
-def _fetch_xml(url):
-    r = http.session().get(url, timeout=120)
-    r.raise_for_status()
-    try:
-        return gzip.decompress(r.content).decode("utf-8", "replace")
-    except (OSError, EOFError):
-        return r.text
+def call(page=1, band=None, sort=("name", "asc")):
+    """One page of the root list (in a price band, sorted), checked: euros, and the page asked for
+    (past page 100 the service answers page 100 again)."""
+    params = {"cat": ROOT_CAT, "store": "1", "listContext": "category", "pageSize": str(PAGE),
+              "currency": "EUR", f"sort[{sort[0]}]": sort[1]}
+    if page > 1:
+        params["currentPage"] = str(page)
+    if band:
+        params["filter[price]"] = f"{amount(band[0])}-{amount(band[1])}"
+    r = http.get(API, params=params, headers={"X-Requested-With": "XMLHttpRequest",
+                                              "Accept": "application/json"})
+    data = r.json()
+    if data.get("currency") != "EUR":
+        raise RuntimeError(f"{r.url}: prices in {data.get('currency')!r}, not EUR")
+    if int(data.get("current_page") or 0) != page:
+        raise RuntimeError(f"{r.url}: answered page {data.get('current_page')}, not {page}")
+    return data
 
 
-def _seed_sitemaps():
-    """Sitemap URLs from robots.txt (Sitemap: lines), or /sitemap.xml as the default."""
-    try:
-        r = http.session().get(f"{BASE}/robots.txt", timeout=60)
-        if r.ok:
-            seeds = re.findall(r"(?im)^\s*Sitemap:\s*(\S+)\s*$", r.text)
-            if seeds:
-                return seeds
-    except Exception as e:  # noqa: BLE001 - robots is only a hint; fall back to the default
-        print(f"WARN robots.txt: {e}", flush=True)
-    return [f"{BASE}/sitemap.xml"]
-
-
-def product_urls():
-    """Every product page URL, plus whether that list is reliably product-only.
-
-    Returns (urls, product_only). When the sitemap index has product-named child sitemaps we
-    follow only those and the count is a reliable product total; otherwise we follow every child
-    (or a flat sitemap) and skip non-product pages while parsing, so no count is trusted.
-    """
-    pages, children = [], []
-    for sm in _seed_sitemaps():
-        try:
-            xml = _fetch_xml(sm)
-        except Exception as e:  # noqa: BLE001 - one bad sitemap must not stop the others
-            print(f"WARN sitemap {sm}: {e}", flush=True)
-            continue
-        for loc in _locs(xml):
-            (children if ".xml" in loc.lower() else pages).append(loc)
-
-    product_only = False
-    if children:
-        product_children = [c for c in children if "product" in c.lower()]
-        chosen = product_children or children
-        product_only = bool(product_children)
-        for sm in sorted(set(chosen)):
-            try:
-                xml = _fetch_xml(sm)
-            except Exception as e:  # noqa: BLE001
-                print(f"WARN sitemap {sm}: {e}", flush=True)
-                continue
-            for loc in _locs(xml):
-                if ".xml" not in loc.lower():   # ignore a second level of nesting (rare)
-                    pages.append(loc)
-
-    urls = sorted(u for u in set(pages) if u.rstrip("/") != BASE)
-    return urls, product_only
-
-
-def product_jsonld(soup):
-    for tag in soup.find_all("script", type="application/ld+json"):
-        try:
-            data = json.loads(tag.string or "")
-        except (ValueError, TypeError):
-            continue
-        nodes = data.get("@graph", data) if isinstance(data, dict) else data
-        for node in nodes if isinstance(nodes, list) else [nodes]:
-            t = node.get("@type") if isinstance(node, dict) else None
-            if t == "Product" or (isinstance(t, list) and "Product" in t):
-                return node
-    return None
-
-
-def _entity_id(html):
-    for rx in ID_RES:
-        m = rx.search(html)
-        if m:
-            return m.group(1)
-    return ""
-
-
-def _price_amount(soup, price_type):
-    el = soup.select_one(f'[data-price-type="{price_type}"][data-price-amount]')
-    return to_float(el.get("data-price-amount")) if el else None
-
-
-def build_row(url, html, scraped_at, currency_seen):
-    soup = BeautifulSoup(html, "html.parser")
-    ld = product_jsonld(soup)
-    body_classes = (soup.body.get("class") or []) if soup.body else []
-    is_product = (ld is not None or "catalog-product-view" in body_classes
-                  or "product_addtocart_form" in html)
-    if not is_product:
-        return None                   # category / CMS page
-
-    entity_id = _entity_id(html)
-    sku = clean(ld.get("sku")) if ld else ""
-    if not sku:
-        node = soup.select_one('[itemprop="sku"], .product.attribute.sku .value, .product-sku')
-        sku = clean(node.get_text()) if node else ""
-    mpn = (clean(ld.get("mpn")) if ld else "") or sku
-
-    title = clean(ld.get("name")) if ld else ""
-    if not title:
-        h1 = soup.select_one("h1.page-title .base, h1.page-title, h1 .base, h1")
-        title = clean(h1.get_text()) if h1 else ""
-
-    brand = (ld or {}).get("brand")
-    brand = clean(brand.get("name")) if isinstance(brand, dict) else clean(brand)
-
-    offers = (ld or {}).get("offers") or {}
-    offer = offers[0] if isinstance(offers, list) and offers else offers
-    offer = offer if isinstance(offer, dict) else {}
-    cur = offer.get("priceCurrency") or _meta(soup, itemprop="priceCurrency") \
-        or _meta(soup, property="product:price:currency") or _meta(soup, property="og:price:currency")
-    if cur and not currency_seen.get("value"):
-        currency_seen["value"] = clean(cur)
-
-    price = to_float(offer.get("price") or offer.get("lowPrice"))
-    if price is None:
-        price = _price_amount(soup, "finalPrice")
-    if price is None:
-        any_amt = soup.select_one("[data-price-amount]")
-        price = to_float(any_amt.get("data-price-amount")) if any_amt else None
-    compare = _price_amount(soup, "oldPrice")
-
-    cond = str(offer.get("itemCondition") or "").lower()
-    condition = next((v for k, v in CONDITIONS.items() if k in cond), "")
-
-    avail_text = str(offer.get("availability") or "").lower()
-    if avail_text:
-        available = "instock" in avail_text or "limitedavailability" in avail_text \
-            or "presale" in avail_text or "backorder" in avail_text
+def plan(lo, hi, lists):
+    """Split the price band lo..hi until each list holds at most WINDOW products; append
+    (band, sort, count, first page) to `lists`."""
+    first = call(1, (lo, hi))
+    n = int(first.get("items_count") or 0)
+    if n <= WINDOW:
+        if n:
+            lists.append(((lo, hi), ("name", "asc"), n, first))
+    elif hi - lo >= 0.02:
+        mid = round((lo + hi) / 2, 2)
+        plan(lo, mid, lists)
+        plan(mid, hi, lists)
+    elif n <= 2 * WINDOW:   # one price, more than one list holds: both ends of the name order
+        lists.append(((lo, hi), ("name", "asc"), n, first))
+        lists.append(((lo, hi), ("name", "desc"), n, None))
     else:
-        low = html.lower()
-        available = ("product_addtocart_form" in html or "available" in body_classes) \
-            and not any(w in low for w in OOS_WORDS)
+        raise RuntimeError(f"{n} products at price {amount(lo)}-{amount(hi)}: more than 2 lists "
+                           "can reach; the run stops")
 
-    image = (ld or {}).get("image")
-    if isinstance(image, list):
-        image = image[0] if image else ""
-    if isinstance(image, dict):
-        image = image.get("url") or ""
-    image = clean(image) if image else ""
-    if not image:
-        image = _meta(soup, property="og:image")
-    if image.startswith("//"):
-        image = "https:" + image
-    elif image.startswith("/"):
-        image = BASE + image
-    description = (ld or {}).get("description") or _meta(soup, property="og:description") \
-        or _meta(soup, name="description")
 
-    product_id = entity_id or sku or clean(url.split("?")[0].rstrip("/").split("/")[-1])
-    if not product_id:
-        return None
+def build_row(it, scraped_at):
+    sku = (it.get("sku") or "").strip()
+    price = to_float(it.get("price")) or None          # 0 = no price on the page
+    regular = to_float(it.get("regular_price"))
+    image = it.get("list_image") or ""
     return schema.product_row({
         "scraped_at": scraped_at, "website": SITE,
-        "product_id": product_id,
-        "sku": sku, "part_number": mpn, "model_number": mpn,
-        "title": title, "brand": brand,
-        "condition": condition,
+        "product_id": str(it["id"]),
+        "sku": sku, "part_number": sku,
+        "title": (it.get("name") or "").strip(),
+        "brand": (it.get("product_brand") or it.get("brand_ice") or "").strip(),
+        "condition": (it.get("condition_value") or "").strip(),
+        "other_specs": "configurable system, price from" if it.get("is_configurator") else None,
         "price": price,
-        "compare_at_price": compare if (price and compare and compare > price) else None,
-        "available": available,
-        "image_url": image or None,
-        "description": schema.plain_text(description),
-        "url": url.split("?")[0],
+        "compare_at_price": regular if (price and regular and regular > price) else None,
+        "available": bool(it.get("is_salable")),
+        "image_url": image if image.startswith("http") and "placeholder" not in image else None,
+        "url": (it.get("product_url") or "").split("?")[0],
     })
 
 
-def _meta(soup, **attrs):
-    tag = soup.find("meta", attrs=attrs)
-    return tag.get("content") if tag and tag.get("content") else ""
-
-
-def fetch(url):
-    try:
-        r = http.session().get(url, timeout=60)
-        if r.status_code == 404:
-            return None
-        r.raise_for_status()
-        return url, r.text
-    except Exception as e:  # noqa: BLE001 - one bad page must not stop the run
-        print(f"WARN {url}: {e}", flush=True)
-        return None
-
-
 def scrape(limit, scraped_at):
-    urls, product_only = product_urls()
-    print(f"sitemap lists {len(urls)} URLs (product-only sitemap: {product_only})", flush=True)
-    todo = urls[:limit] if limit else urls
-    rows, seen, currency_seen = [], set(), {}
+    root = call(1)
+    listed = int(root.get("items_count") or 0)
+    print(f"store lists {listed} products", flush=True)
+    if limit:   # a short test: the first pages of the root list
+        items = list(root.get("items") or [])
+        page = 1
+        while len(items) < limit and page < min(math.ceil(listed / PAGE), 100):
+            page += 1
+            items += call(page).get("items") or []
+        return [build_row(it, scraped_at) for it in items[:limit]], None
+
+    top = to_float((call(1, sort=("price", "desc")).get("items") or [{}])[0].get("price")) or 0
+    lists = []
+    plan(0, math.floor(top) + 1, lists)
+    print(f"{len(lists)} lists (price bands up to {amount(top)} EUR): "
+          f"{sum(c for _, s, c, _ in lists if s[1] == 'asc')} products", flush=True)
+
+    got = {band: {} for band, _, _, _ in lists}      # band -> {product id: item}
+    held = {band: n for band, _, n, _ in lists}
+    jobs = []
+    for band, sort, n, first in lists:
+        if first is not None:
+            got[band].update((str(it["id"]), it) for it in first.get("items") or [])
+        jobs += [(band, sort, p) for p in range(1 if first is None else 2,
+                                                min(math.ceil(n / PAGE), 100) + 1)]
     with ThreadPoolExecutor(WORKERS) as pool:
-        for i, page in enumerate(pool.map(fetch, todo), 1):
-            if page:
-                row = build_row(page[0], page[1], scraped_at, currency_seen)
-                if row:
-                    pid = row[schema.PRODUCT_COLUMNS.index("product_id")]
-                    if pid and pid not in seen:
-                        seen.add(pid)
-                        rows.append(row)
-            if i % 200 == 0 or i == len(todo):
-                print(f"{i}/{len(todo)} pages, {len(rows)} products", flush=True)
-    print(f"price currency seen on site: {currency_seen.get('value') or 'unknown'} "
-          f"(stored as EUR by assumption)", flush=True)
-    # Only trust a product count when the URLs came from a product-only sitemap.
-    listed = len(urls) if (product_only and not limit) else None
+        for i, ((band, _, _), data) in enumerate(
+                zip(jobs, pool.map(lambda j: call(j[2], j[0], j[1]), jobs)), 1):
+            got[band].update((str(it["id"]), it) for it in data.get("items") or [])
+            if i % 100 == 0 or i == len(jobs):
+                print(f"{i}/{len(jobs)} pages", flush=True)
+
+    by_id = {}
+    for band, items in got.items():
+        if len(items) < held[band]:
+            print(f"WARN price {amount(band[0])}-{amount(band[1])}: {len(items)} of {held[band]} "
+                  "products", flush=True)
+        by_id.update(items)
+    rows = [build_row(it, scraped_at) for it in by_id.values()]
     return rows, listed
 
 
