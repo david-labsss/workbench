@@ -14,7 +14,10 @@ stock count when the store shows it, and whether it is in stock. The buy button 
 Cart" even on sold-out products, so in stock = an "Add to Cart" / "Pre-Order" button and no
 "Out of stock" message (#alertBox-message-text) and no stock count of 0 (checked 2026-12-01
 against the full page's own "instock" flag). The number of products to check against is the
-product count of the store's sitemap.
+product count of the store's sitemap. A third of the pages have no condition field; nearly all of those say
+so in their description instead ("The D5989-63001 has been fully refurbished by serverworlds.com",
+14,966 of 15,485 on 2026-12-02). The page's hidden schema.org tag says New on all of them (60 of 60
+opened), so it is not used.
 
 Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
@@ -37,6 +40,7 @@ IN_STOCK_BUTTONS = ("add to cart", "pre-order")
 SKIP_DETAILS = {"availability", "shipping", "sku", "condition", "mpn", "brand", "minimum purchase",
                 "maximum purchase"}
 PRICE_RE = re.compile(r"[\d,]+(?:\.\d+)?")
+REFURBISHED_RE = re.compile(r"\bhas been fully refurbished by serverworlds\b", re.I)
 
 
 def sitemap_urls(kind):
@@ -104,6 +108,10 @@ def parse(url, html, scraped_at):
     image = soup.select_one(".productView-image img")
     image_url = (image.get("src") or image.get("data-src")) if image else ""   # cdn11 absolute url
     desc = soup.select_one("#tab-description")
+    description = schema.plain_text(desc.get_text(" ")) if desc else None
+    condition = details.get("condition", "")
+    if not condition and REFURBISHED_RE.search(description or ""):
+        condition = "Refurbished"
     return schema.product_row({
         "scraped_at": scraped_at,
         "website": SITE,
@@ -112,14 +120,14 @@ def parse(url, html, scraped_at):
         "part_number": details.get("mpn") or sku,
         "title": clean(title.get_text()),
         "brand": clean(brand.get_text()) if brand else details.get("brand", ""),
-        "condition": details.get("condition", ""),
+        "condition": condition,
         "other_specs": "; ".join(other),
         "price": price,
         "compare_at_price": compare if compare and price and compare > price else None,
         "available": in_stock,
         "stock_qty": float(stock_text) if stock_text.isdigit() else None,
         "image_url": image_url or None,
-        "description": schema.plain_text(desc.get_text(" ")) if desc else None,
+        "description": description,
         "url": url,
     })
 
