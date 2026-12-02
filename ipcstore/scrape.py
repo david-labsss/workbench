@@ -38,12 +38,14 @@ Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
 import math
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from bs4 import BeautifulSoup
+from curl_cffi import requests as cffi
 
-from common import http, runner, schema
+from common import runner, schema
 
 SITE = "ipcstore"
 BASE = "https://ipcstore.com"
@@ -78,10 +80,39 @@ CONDITIONS = [(re.compile(r"\brefurbished\b|\brefurb\b|\brenewed\b", re.I), "Ref
               (re.compile(r"\bused\b|\bpre-?owned\b", re.I), "Used")]
 
 
+_local = threading.local()
+RETRY_STATUS = {429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
+TRIES = 5
+
+
+def session():
+    """One curl_cffi session per thread with Firefox's fingerprint. Since about 11-25 the store's nginx
+    answers python-requests with 403 (GitHub's runners, and a home PC on 12-02), and also curl_cffi's
+    Chrome fingerprint, while Firefox's and Safari's are served (home PC, 12-02): it filters by the
+    connection's fingerprint, not by address."""
+    s = getattr(_local, "session", None)
+    if s is None:
+        s = _local.session = cffi.Session(impersonate="firefox")
+    return s
+
+
 def get(url):
-    r = http.session().get(url, timeout=120)
-    r.raise_for_status()
-    return r.text
+    """Page text. Retries 429 / 5xx answers and dropped connections, waiting longer each time; any
+    other error status (403, 404) raises at once, so a failed page never looks like an empty one."""
+    last = ""
+    for i in range(TRIES):
+        try:
+            r = session().get(url, timeout=120)
+        except cffi.RequestsError as e:
+            last = f"{type(e).__name__}: {e}"[:200]
+        else:
+            if r.status_code == 200:
+                return r.text
+            last = f"HTTP {r.status_code}"
+            if r.status_code not in RETRY_STATUS:
+                break
+        time.sleep(10 * (i + 1))
+    raise RuntimeError(f"{url}: {last}")
 
 
 def clean(text):
