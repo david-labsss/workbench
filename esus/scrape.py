@@ -82,9 +82,12 @@ def producer_urls():
 
 
 def card_price(card):
+    """The card's price incl. VAT (else excl. VAT); None when the store shows "0,00 €", its
+    no-price / ask-us placeholder (12-02 first save: 8,099 cards), never a $0 price."""
     brutto = card.select_one(".price__brutto")
     netto = card.select_one(".price__netto")
-    return eur(brutto.get_text()) if brutto else (eur(netto.get_text()) if netto else None)
+    price = eur(brutto.get_text()) if brutto else (eur(netto.get_text()) if netto else None)
+    return price or None
 
 
 def card_available(card, price):
