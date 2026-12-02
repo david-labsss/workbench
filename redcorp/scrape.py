@@ -10,8 +10,17 @@ is read the same way as goharddrive: collect the product URLs from the sitemaps,
 product page. The catalogue is large, so only product URLs whose category segment is about
 server / storage / networking hardware are kept; MAX_PRODUCTS caps test runs.
 
-redcorp sits behind Cloudflare and its origin intermittently answers 522/52x; get() retries those
-and connection errors so a flaky response never looks like a gone product. Prices are euros (EUR).
+redcorp sits behind Cloudflare and its origin intermittently answers 522/52x, and once (12-02) 503
+for ~27 minutes; get() retries those and connection errors, waiting up to ~45 minutes in all, so a
+flaky response or a short outage never looks like a gone product. Prices are euros (EUR).
+
+A few sitemap URLs carry a raw control character in the slug (e.g. a DEL, 0x7F, in
+.../gnc-0107-gigabit-fiber-pci-network-card-<DEL>-...multi-gnc-0107/m7332935); the store's IIS
+answers those "400 Bad Request - Invalid URL", which failed every run from 11-13 to 12-01. The
+product is chosen by the last path segment (the id), not the slug (checked: .../x/m7332935 shows
+the same product), so control characters are dropped from sitemap URLs, and a page that still
+answers 400 is read once more with a plain a-z0-9 slug. The saved url is the page's own canonical
+one (JSON-LD offers.url).
 Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
 import json
@@ -33,6 +42,7 @@ RETRY_STATUS = {429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.I)
 LD_RE = re.compile(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.S | re.I)
 CATEGORY_RE = re.compile(r"/en/product/([^/]+)/")
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")        # IIS answers 400 to these in a URL
 CAPACITY_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(TB|GB)\b", re.I)
 
 # Product URLs are kept when their category segment looks like server / storage / networking gear
@@ -57,7 +67,7 @@ def get(url, timeout=60):
     """A GET that retries Cloudflare 52x / 5xx / connection errors (common/http handles 429/5xx
     at the adapter level, but not Cloudflare's 522). Returns the response (incl. 404) or raises."""
     last = None
-    for attempt in range(6):
+    for attempt in range(8):
         try:
             r = http.session().get(url, timeout=timeout)
             if r.status_code in RETRY_STATUS:
@@ -66,8 +76,19 @@ def get(url, timeout=60):
                 return r
         except requests.RequestException as e:
             last = str(e)
-        time.sleep(2 * (attempt + 1))
+        if attempt < 7:
+            # the session already retried for ~2 min; wait 1, 2, ... 7 min more (~45 min in all)
+            print(f"WARN {last} on {url} (try {attempt + 1} of 8); waiting {attempt + 1} min",
+                  flush=True)
+            time.sleep(60 * (attempt + 1))
     raise RuntimeError(f"{url}: {last}")
+
+
+def plain_slug_url(url):
+    """The same product URL with an a-z0-9 slug (the store ignores the slug; the id decides)."""
+    head, slug, pid = url.rsplit("/", 2)
+    slug = re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", slug.lower())).strip("-") or "p"
+    return f"{head}/{slug}/{pid}"
 
 
 def sub_sitemaps():
@@ -82,6 +103,7 @@ def scoped_urls(sitemap_url):
     r.raise_for_status()
     out = []
     for u in LOC_RE.findall(r.text):
+        u = CONTROL_RE.sub("", u)
         m = CATEGORY_RE.search(u)
         if m and SCOPE_RE.search(m.group(1)) and not EXCLUDE_RE.search(m.group(1)):
             out.append(u)
@@ -126,6 +148,9 @@ def abs_image(img):
 
 def parse(url, scraped_at):
     r = get(url)
+    if r.status_code == 400:
+        print(f"WARN 400 Bad Request, reading it with a plain slug: {url}", flush=True)
+        r = get(plain_slug_url(url))
     if r.status_code == 404:
         return None
     r.raise_for_status()

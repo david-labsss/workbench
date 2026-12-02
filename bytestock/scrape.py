@@ -1,259 +1,251 @@
-"""Scrape shop.bytestock.com (Magento 2 GraphQL): every run's full snapshot appended to Postgres.
+"""Scrape bytestock.com (Shopify, ~1.5k products): every run's full snapshot appended to Postgres.
 
-Bytestock is a UK refurbished-server reseller; prices are in GBP (the number is stored as-is in
-the price column). Everything comes from the store's public GraphQL API (POST /graphql), no
-product pages.
+Bytestock is a UK refurbished-server reseller; prices are in GBP. In late 2026 the store moved
+from Magento (shop.bytestock.com/graphql) to Shopify ("Our company site and online shop are now
+one website"); the old Magento GraphQL endpoint now answers non-JSON, which failed every run
+until 12-02. shop.bytestock.com sits behind a Cloudflare challenge from some networks, and the
+Shopify front (bytestock.com) rate-limits /products.json and pages hard (HTTP 429
+"local_rate_limited", Retry-After 60, after a handful of requests). So everything comes from the
+store's Storefront GraphQL API on its own Shopify domain (cuxhhy-3s.myshopify.com/api/<ver>/
+graphql.json), which answers without a token and is not rate-limited that way: one products
+listing, 250 per page, cursor-paged (~7 requests).
 
-Strategy differs from the avoira/teqex scrapers: bytestock's Magento schema does NOT expose a
-`price` filter (`ProductAttributeFilterInput` has no `price` field), so the catalogue can't be
-split by price. Instead it is covered by CATEGORY: the category tree is read, and every category
-node with products is fetched by `category_uid` and the products deduped by their Magento entity
-id. The catalogue is small (~3.4k products) and every category is well under Magento's 10,000
--result-per-filter cap, so no further splitting is needed; a category that ever hit the cap would
-take its first 10,000 and warn (there is no price axis to split on).
+PRICES INCLUDE 20% UK VAT. The Shopify variant price is the VAT-inclusive price; the product page
+shows it as the second line ("£1,554.00 inc VAT") under the headline ex-VAT price ("£1,295.00",
+= price / 1.2). The inclusive number is saved as-is (like the other UK / EU stores); anything that
+compares it with US prices must remove the VAT first.
 
-Mapped: product_id (decoded uid), sku / part_number / model_number (the store's Mfr Part#), title,
-brand (manufacturer label when the store populates it - usually blank here), category (deepest
-path), price (final, GBP), compare_at_price (regular when a sale price is lower), availability
-(stock_status), url. `url_suffix` is empty on this store, so product URLs are BASE/<url_key>.
+One row per variant: product_id = variant id, parent_id = product id. sku = the store's own
+"Byte code" (e.g. SSD-0294-0001). The manufacturer part numbers are in the product tags (e.g.
+MZQLB7T6HALA-00W07, PM983a; tags starting "byte:" are the store's own): model_number = all of
+them joined " / " (the page's "Manufacturer code" line), part_number = the longest (most specific)
+one that is not just another code plus a suffix (850882-001-HYN is the SK hynix build of
+850882-001; the product also sells Micron / Samsung builds, so its part number is 850882-001). vendor is the store's own name on most products, so the brand is then read from the title's
+first word(s). category = product type, price = variant price (a 0.00 price means quote-only, so
+it is saved blank), compare_at_price only when above the price, available = availableForSale.
+The public API carries no stock count (quantityAvailable is access-denied), so stock_qty stays
+blank. url = the product's own bytestock.com page (+ ?variant= on multi-variant products).
 
-====================================================================================================
-NOT VERIFIED END-TO-END. From a non-US IP (Pakistan) the whole shop.bytestock.com domain sits
-behind a Cloudflare managed challenge (cf-mitigated: challenge), so a local DRY_RUN cannot reach
-it. From a US IP the store answers normally: the GraphQL API, category tree and product records
-used here were all validated from the US (GET /graphql?query=..., which Magento accepts for
-queries). This scraper therefore MUST run from a US runner. If a future schema check shows the
-store DOES expose a `price` filter, switch to the simpler whole-catalogue price split used by the
-avoira scraper.
-====================================================================================================
+The product count comes from /meta.json (published_products_count) as a completeness check: a run
+that reaches fewer than 98% of it is refused. (That count stops at 25,001 on big stores, so it is
+only a valid check while the store stays well below 25k products.)
 
-Env vars:
-  DATABASE_URL   Postgres URL for the scraper_writer role
-  MAX_PRODUCTS   optional, stop after about N products (test runs)
-  DRY_RUN        optional, "1" = print sample rows, don't write anything
-Run steps and changes: common/runner.py. Columns: common/schema.py.
+Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
-import base64
-import math
 import re
+import sys
 import time
 
 from common import http, runner, schema
 
 SITE = "bytestock"
-BASE = "https://shop.bytestock.com"
-GRAPHQL = f"{BASE}/graphql"
-CAP = 10000          # Magento never returns more results than this for one filter
-PAGE = 200           # products per page (currentPage * pageSize must stay <= CAP)
-MAX_PAGE = CAP // PAGE
-DELAY = 0.3          # polite pause between requests
+BASE = "https://bytestock.com"
+SHOP = "https://cuxhhy-3s.myshopify.com"     # the store's own Shopify domain (meta.json)
+API = SHOP + "/api/2025-07/graphql.json"
+PAGE = 250             # Storefront max per request
+PAGE_DELAY = 0.5       # polite pause between requests
+STORE_VENDOR = "bytestock.com"
 
-PRODUCT_FIELDS = (
-    "uid sku name url_key url_suffix stock_status only_x_left_in_stock manufacturer "
-    "price_range{minimum_price{regular_price{value} final_price{value}}} "
-    "categories{name url_path}"
-)
-_CAT_FIELDS = "uid name level product_count children_count"
-
+CAPACITY_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(TB|GB)\b", re.I)
+TWO_WORD_BRANDS = {"sk": "SK hynix", "western": "Western Digital"}
 CONDITIONS = [
     ("refurbished", "Refurbished"), ("recertified", "Recertified"), ("renewed", "Renewed"),
     ("open box", "Open Box"), ("open-box", "Open Box"), ("pre-owned", "Used"),
     ("preowned", "Used"), ("ex-demo", "Used"), ("used", "Used"), ("new", "New"),
 ]
 
-
-def _category_query(depth=7):
-    inner = _CAT_FIELDS
-    for _ in range(depth - 1):
-        inner = f"{_CAT_FIELDS} children{{{inner}}}"
-    return f"{{categoryList(filters:{{}}){{{inner}}}}}"
-
-
-CATEGORY_QUERY = _category_query()
-
-
-# ---------------------------------------------------------------- GraphQL
-def gql(query):
-    """Run one GraphQL request. Any error raises (a failed request must never look like
-    "no more products": Magento answers some errors with HTTP 200 + an errors key)."""
-    for attempt in range(1, 5):
-        try:
-            r = http.session().post(GRAPHQL, json={"query": query}, timeout=120)
-            body = r.json()
-            if r.status_code == 200 and body.get("data") and not body.get("errors"):
-                return body["data"]
-            raise RuntimeError(f"HTTP {r.status_code}: {str(body.get('errors') or body)[:300]}")
-        except Exception as e:  # noqa: BLE001 - retry transient failures, then give up loudly
-            if attempt == 4:
-                raise RuntimeError(f"GraphQL request failed 4 times: {e}") from e
-            print(f"WARN GraphQL attempt {attempt} failed: {e}", flush=True)
-            time.sleep(5 * attempt)
+VARIANT_FIELDS = "id sku title price { amount } compareAtPrice { amount } availableForSale"
+LIST_QUERY = """
+query($first: Int!, $after: String) {
+  products(first: $first, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id title handle vendor productType tags onlineStoreUrl featuredImage { url } descriptionHtml
+      variants(first: 100) { pageInfo { hasNextPage endCursor } nodes { %s } }
+    }
+  }
+}""" % VARIANT_FIELDS
+MORE_VARIANTS_QUERY = """
+query($id: ID!, $after: String) {
+  product(id: $id) {
+    variants(first: 250, after: $after) { pageInfo { hasNextPage endCursor } nodes { %s } }
+  }
+}""" % VARIANT_FIELDS
 
 
-def products_query(category_uid, page_size, page, fields):
-    return (f'{{products(filter:{{category_uid:{{eq:"{category_uid}"}}}},'
-            f"pageSize:{page_size},currentPage:{page}){{total_count items{{{fields}}}}}}}")
+def gql(query, variables=None):
+    """Run a query; retry GraphQL-level throttling / internal errors, raise on anything else, so a
+    failed request is never read as the end of the listing."""
+    for attempt in range(6):
+        r = http.session().post(API, json={"query": query, "variables": variables or {}},
+                                headers={"Content-Type": "application/json"}, timeout=60)
+        r.raise_for_status()
+        data = r.json()
+        errors = data.get("errors")
+        if not errors:
+            return data["data"]
+        codes = {(e.get("extensions") or {}).get("code") for e in errors}
+        if codes & {"THROTTLED", "INTERNAL_SERVER_ERROR"} and attempt < 5:
+            time.sleep(5 * (attempt + 1))
+            continue
+        raise RuntimeError(f"Storefront API error: {errors[0].get('message')}")
+    raise RuntimeError("Storefront API kept failing")
 
 
-def count(category_uid):
-    return gql(products_query(category_uid, 1, 1, "uid"))["products"]["total_count"]
+def all_variants(node):
+    """Every variant of a product: the listing carries the first 100, the rest are paged here."""
+    variants = node.get("variants") or {}
+    nodes = list(variants.get("nodes") or [])
+    info = variants.get("pageInfo") or {}
+    while info.get("hasNextPage"):
+        page = gql(MORE_VARIANTS_QUERY, {"id": node["id"], "after": info["endCursor"]})
+        page = page["product"]["variants"]
+        nodes += page["nodes"]
+        info = page["pageInfo"]
+    return nodes
 
 
-def page_category(category_uid, seen, scraped_at, mfr, limit):
-    """Page every product in one category (up to the cap) into `seen`."""
-    total = count(category_uid)
-    if total == 0:
-        return
-    if total >= CAP:
-        print(f"WARN category {category_uid} has {total} products (>= cap); "
-              f"taking the first {CAP} (no price filter to split on)", flush=True)
-    pages = min(math.ceil(min(total, CAP) / PAGE), MAX_PAGE)
-    for page in range(1, pages + 1):
-        items = gql(products_query(category_uid, PAGE, page, PRODUCT_FIELDS))["products"]["items"]
-        for it in items:
-            add_item(it, seen, scraped_at, mfr)
-        if not items or (limit and len(seen) >= limit):
+def fetch_all(limit=0):
+    by_id, after = {}, None
+    while True:
+        page = gql(LIST_QUERY, {"first": PAGE, "after": after})["products"]
+        for n in page["nodes"]:
+            by_id[n["id"]] = n
+        print(f"{len(by_id)} products", flush=True)
+        if not page["pageInfo"]["hasNextPage"] or (limit and len(by_id) >= limit):
             break
-        time.sleep(DELAY)
+        after = page["pageInfo"]["endCursor"]
+        time.sleep(PAGE_DELAY)
+    items = list(by_id.values())[:limit] if limit else list(by_id.values())
+    for n in items:
+        n["variants"]["nodes"] = all_variants(n)
+    return items
 
 
-# ---------------------------------------------------------------- categories
-def category_nodes():
-    """Every category node (uid, name, product_count) that has products, INCLUDING the store root
-    (on this store the root is an anchor that lists the whole catalogue, so fetching it alone
-    covers everything; the child categories are kept as a safety net and the overlap is removed by
-    product id). Returns (nodes sorted largest-first, root_total). Deduped by uid."""
-    data = gql(CATEGORY_QUERY)
-    roots = data.get("categoryList") or []
-    best, root_total = {}, 0
-
-    def walk(node):
-        pc = node.get("product_count") or 0
-        if pc > 0:
-            uid = node["uid"]
-            if uid not in best or pc > best[uid][1]:
-                best[uid] = (node.get("name") or uid, pc)
-        for child in node.get("children") or []:
-            walk(child)
-
-    for root in roots:
-        root_total = max(root_total, root.get("product_count") or 0)
-        walk(root)
-    nodes = sorted(((uid, name, pc) for uid, (name, pc) in best.items()),
-                   key=lambda n: -n[2])  # largest first: the root anchor goes first
-    return nodes, root_total
-
-
-# ---------------------------------------------------------------- brand (manufacturer) labels
-def manufacturer_labels():
-    """{option id -> brand label}; best-effort (the store may leave manufacturer unset)."""
+def listed_total():
+    """The store's own published product count, a completeness check only."""
     try:
-        data = gql('{customAttributeMetadata(attributes:[{attribute_code:"manufacturer",'
-                   'entity_type:"catalog_product"}]){items{attribute_options{label value}}}}')
-        items = data["customAttributeMetadata"]["items"]
-        out = {}
-        for o in (items[0]["attribute_options"] if items else []):
-            label = (o.get("label") or "").strip()
-            if label and re.search(r"[A-Za-z]", label) and len(label) >= 2:
-                out[str(o["value"])] = label
-        return out
-    except Exception as e:  # noqa: BLE001 - brand is optional; never fail the run over it
-        print(f"WARN could not load manufacturer labels: {e}", flush=True)
-        return {}
+        count = http.get(f"{SHOP}/meta.json", timeout=30).json().get("published_products_count")
+        return int(count) if count else None
+    except Exception as e:  # noqa: BLE001 - only a sanity check
+        print(f"WARN couldn't read the published product count: {e}", flush=True)
+        return None
 
 
 # ---------------------------------------------------------------- mapping
-def to_float(value):
+def to_float(v):
     try:
-        return float(value)
+        return float(v)
     except (TypeError, ValueError):
         return None
 
 
-def money(value):
-    v = to_float(value)
-    return round(v, 2) if v else None  # store sends float noise (x.xxx001); 2dp = real GBP
+def money(m):
+    """A positive price from a {amount} money object, or None ("0.0" = quote-only, not free)."""
+    v = to_float((m or {}).get("amount"))
+    return round(v, 2) if v else None
 
 
-def category_path(categories):
-    names = {c["url_path"]: c["name"] for c in categories or [] if c.get("url_path")}
-    if not names:
-        return ""
-    parts = max(names, key=lambda p: p.count("/")).split("/")
-    return " > ".join(
-        names.get("/".join(parts[:i + 1]), parts[i].replace("-", " ").title())
-        for i in range(len(parts)))
+def alnum(s):
+    return re.sub(r"[^A-Z0-9]", "", s.upper())
+
+
+def part_codes(tags):
+    """The manufacturer part numbers in a product's tags, in tag order: no store ("byte:") tags,
+    no phrases, at least one digit; a de-hyphenated copy of another code (X710T4L next to
+    X710-T4L) is dropped."""
+    codes = [t.strip() for t in tags or []
+             if not t.startswith("byte:") and " " not in t.strip() and re.search(r"\d", t)
+             and len(t.strip()) >= 3]
+    punctuated = {alnum(c) for c in codes if alnum(c) != c.upper()}
+    out = []
+    for c in codes:
+        if alnum(c) == c.upper() and alnum(c) in punctuated:
+            continue
+        if c not in out:
+            out.append(c)
+    return out
+
+
+def main_part(codes):
+    """The most specific code, skipping a code that is another code plus a suffix."""
+    keys = [alnum(c) for c in codes]
+    base = [c for c, k in zip(codes, keys)
+            if not any(o != k and k.startswith(o) for o in keys)]
+    return max(base, key=lambda c: len(alnum(c))) if base else ""
+
+
+def brand_of(vendor, title):
+    if vendor and vendor.strip().lower() != STORE_VENDOR:
+        return vendor.strip()
+    first = re.split(r"[\s,]+", (title or "").strip(), maxsplit=1)[0]
+    return TWO_WORD_BRANDS.get(first.lower(), first)
 
 
 def condition_of(*texts):
     blob = " ".join(t for t in texts if t).lower()
     for needle, label in CONDITIONS:
-        if needle in blob:
+        if re.search(rf"\b{re.escape(needle)}\b", blob):
             return label
     return ""
 
 
-def decode_uid(uid):
-    try:
-        return base64.b64decode(uid).decode()
-    except Exception:  # noqa: BLE001 - uid may already be a plain id
-        return str(uid)
+def build_rows(n, scraped_at):
+    title = re.sub(r"\s+", " ", n.get("title") or "").strip()
+    product_id = n["id"].rsplit("/", 1)[-1]
+    variants = (n.get("variants") or {}).get("nodes") or []
+    codes = part_codes(n.get("tags"))
+    part_number = main_part(codes)
+    category = n.get("productType") or ""
+    brand = brand_of(n.get("vendor"), title)
+    image_url = (n.get("featuredImage") or {}).get("url") or None
+    description = schema.plain_text(n.get("descriptionHtml"))
+    page_url = n.get("onlineStoreUrl") or f"{BASE}/products/{n['handle']}"
+    multi = len(variants) > 1
+    rows = []
+    for v in variants:
+        vid = v["id"].rsplit("/", 1)[-1]
+        option = v.get("title") or ""
+        full_title = title if option in ("", "Default Title") or not multi else f"{title} - {option}"
+        price = money(v.get("price"))
+        compare = money(v.get("compareAtPrice"))
+        cap = CAPACITY_RE.search(title)
+        rows.append(schema.product_row({
+            "scraped_at": scraped_at,
+            "website": SITE,
+            "product_id": vid,                 # unique: one row per variant
+            "parent_id": product_id,
+            "variant_id": vid,
+            "sku": (v.get("sku") or "").strip(),
+            "part_number": part_number,
+            "model_number": " / ".join(codes),
+            "title": full_title,
+            "brand": brand,
+            "category": category,
+            "condition": condition_of(full_title),
+            "capacity": (cap.group(1) + cap.group(2).upper()) if cap else "",
+            "price": price,                    # GBP incl. 20% VAT; 0.00 -> blank (quote)
+            "compare_at_price": compare if (price and compare and compare > price) else None,
+            "available": bool(v.get("availableForSale")),
+            "stock_qty": None,                 # not published by the public API
+            "image_url": image_url,
+            "description": description,
+            "url": page_url + (f"?variant={vid}" if multi else ""),
+        }))
+    return rows
 
 
-def add_item(item, seen, scraped_at, mfr):
-    pid = decode_uid(item.get("uid"))
-    if pid in seen:
-        return
-    title = item.get("name") or ""
-    category = category_path(item.get("categories"))
-    prices = (item.get("price_range") or {}).get("minimum_price") or {}
-    final = money((prices.get("final_price") or {}).get("value"))
-    regular = money((prices.get("regular_price") or {}).get("value"))
-    sku = item.get("sku") or ""
-    brand = mfr.get(str(item.get("manufacturer"))) if item.get("manufacturer") is not None else ""
-    url_key = item.get("url_key") or ""
-    url = f"{BASE}/{url_key}{item.get('url_suffix') or ''}" if url_key else BASE
-    seen[pid] = schema.product_row({
-        "scraped_at": scraped_at,
-        "website": SITE,
-        "product_id": pid,
-        "variant_id": pid,
-        "sku": sku,
-        "part_number": sku,          # the store's one identifier (Mfr Part#)
-        "model_number": sku,
-        "title": title,
-        "brand": brand or "",
-        "category": category,
-        "condition": condition_of(title, category),
-        "price": final,
-        "compare_at_price": regular if (final and regular and regular > final) else None,
-        "available": item.get("stock_status") == "IN_STOCK",
-        "stock_qty": item.get("only_x_left_in_stock"),
-        "url": url,
-    })
-
-
-# ---------------------------------------------------------------- run
 def scrape(limit, scraped_at):
-    mfr = manufacturer_labels()
-    nodes, root_total = category_nodes()
-    print(f"catalogue root lists {root_total} products across {len(nodes)} categories; "
-          f"manufacturer labels: {len(mfr)}", flush=True)
-    seen = {}
-    for uid, name, pc in nodes:
-        if limit and len(seen) >= limit:
-            break
-        # The root anchor (fetched first) covers the whole catalogue; once every listed product
-        # is seen, the remaining child categories would only re-fetch duplicates.
-        if not limit and root_total and len(seen) >= root_total:
-            break
-        before = len(seen)
-        page_category(uid, seen, scraped_at, mfr, limit)
-        print(f"  {name!r} (~{pc}): +{len(seen) - before} ({len(seen)} unique total)", flush=True)
-    rows = list(seen.values())
-    if limit:
-        return rows[:limit], None
-    return rows, root_total
+    items = fetch_all(limit)
+    rows = [row for n in items for row in build_rows(n, scraped_at)]
+    listed = None if limit else listed_total()
+    # Product-level completeness guard (rows are per variant; products are the right unit here)
+    if not limit and listed and len(items) < runner.COMPLETE * listed:
+        sys.exit(f"Only fetched {len(items)} of {listed} products ({len(items) / listed:.0%}); "
+                 "not saving a partial snapshot")
+    print(f"fetched {len(items)} unique products -> {len(rows)} variant rows "
+          f"(the store lists {listed})", flush=True)
+    return rows, listed
 
 
 if __name__ == "__main__":
