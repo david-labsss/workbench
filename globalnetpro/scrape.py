@@ -12,19 +12,38 @@ parent_id the internal product id. Quote-only products have no <select> and no p
 a single row (part number from the URL, title/brand from the page) with the price left empty.
 The family segment of the URL is used as the category.
 
+Every product page must be read: a page that still fails after its retries stops the run (never
+saved short; before 12-02 a failed page was skipped and its product silently left out). The
+store's server stops accepting connections from an address that reads it quickly: GitHub's
+runners got "Network is unreachable" (the connection itself failing) after about 200 products, and
+each failed page then hung for minutes in retries, so every run was cancelled at 350 minutes.
+Pages are now read by 2 workers with a pause, a connection that can't be made in 10 s fails at
+once, and 8 failed pages in a row stop the run within minutes with that reason.
+(Home PC 12-02: all 2,290 pages read, see the commit.)
+
 Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
 import json
 import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
+import requests
 from bs4 import BeautifulSoup
 
 from common import http, runner, schema
 
 SITE = "globalnetpro"
 BASE = "https://www.globalnetpro.com"
-WORKERS = 4
+WORKERS = 2
+DELAY = 0.5             # pause after each page, per worker
+TIMEOUT = (10, 60)      # connect, read (s)
+TRIES = 4               # per page, waiting WAIT, 2*WAIT, ... between tries
+WAIT = 10
+RETRY_STATUS = {429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
+MAX_FAILED_IN_A_ROW = 8  # this many pages failing in a row = the store stopped answering us
+MAX_GONE_SHARE = 0.05    # more sitemap links answering 404 than this = the store's outage: stop
 # /products/<family>/<part-number>  (two segments => a product, one segment => a family page)
 PRODUCT_RE = re.compile(r"^https?://[^/]+/products/([^/]+)/([^/]+)$", re.I)
 
@@ -157,16 +176,58 @@ def condition_rows(url, html, scraped_at):
     return rows
 
 
+_local = threading.local()
+_stop = threading.Event()
+_lock = threading.Lock()
+_failed_in_a_row = 0
+
+
+def session():
+    """One plain requests session per thread (no urllib3 retries: fetch() retries itself, so a
+    connection that can't be made fails in seconds instead of hanging for minutes)."""
+    s = getattr(_local, "session", None)
+    if s is None:
+        s = _local.session = requests.Session()
+        s.headers["User-Agent"] = http.USER_AGENT
+    return s
+
+
+def _count(failed):
+    global _failed_in_a_row
+    with _lock:
+        _failed_in_a_row = _failed_in_a_row + 1 if failed else 0
+        if _failed_in_a_row >= MAX_FAILED_IN_A_ROW:
+            _stop.set()
+
+
 def fetch(url):
-    try:
-        r = http.session().get(url, timeout=60)
-        if r.status_code == 404:
-            return None
-        r.raise_for_status()
-        return url, r.text
-    except Exception as e:  # noqa: BLE001 - one bad page must not stop the run
-        print(f"WARN {url}: {e}", flush=True)
-        return None
+    """("ok", url, html), ("gone", url) for a 404 (a delisted sitemap entry), ("fail", url,
+    reason) after TRIES tries, or ("skipped", url) once the run is stopping."""
+    last = ""
+    for attempt in range(1, TRIES + 1):
+        if _stop.is_set():
+            return ("skipped", url)
+        try:
+            r = session().get(url, timeout=TIMEOUT)
+        except requests.RequestException as e:
+            last = f"{type(e).__name__}: {e}"[:200]
+        else:
+            if r.status_code == 200:
+                time.sleep(DELAY)
+                _count(False)
+                return ("ok", url, r.text)
+            if r.status_code == 404:
+                time.sleep(DELAY)
+                _count(False)
+                return ("gone", url)
+            last = f"HTTP {r.status_code}"
+            if r.status_code not in RETRY_STATUS:
+                break
+        if attempt < TRIES:
+            time.sleep(WAIT * attempt)
+    print(f"WARN {url}: {last}", flush=True)
+    _count(True)
+    return ("fail", url, last)
 
 
 def scrape(limit, scraped_at):
@@ -174,17 +235,41 @@ def scrape(limit, scraped_at):
     print(f"sitemap lists {len(urls)} products", flush=True)
     todo = urls[:limit] if limit else urls
     rows, seen = [], set()
+    read = gone = 0
+    failed, skipped = [], 0
     with ThreadPoolExecutor(WORKERS) as pool:
-        for i, page in enumerate(pool.map(fetch, todo), 1):
-            if page:
-                for row in condition_rows(page[0], page[1], scraped_at):
+        for i, res in enumerate(pool.map(fetch, todo), 1):
+            if res[0] == "ok":
+                read += 1
+                for row in condition_rows(res[1], res[2], scraped_at):
                     pid = row[schema.PRODUCT_COLUMNS.index("product_id")]
                     if pid and pid not in seen:
                         seen.add(pid)
                         rows.append(row)
+            elif res[0] == "gone":
+                gone += 1
+            elif res[0] == "fail":
+                failed.append(res)
+            else:
+                skipped += 1
             if i % 200 == 0 or i == len(todo):
-                print(f"{i}/{len(todo)} products, {len(rows)} rows", flush=True)
-    return rows, len(urls)
+                print(f"{i}/{len(todo)} products: {read} read, {gone} gone (404), "
+                      f"{len(failed)} failed, {len(rows)} rows", flush=True)
+    # A product page that could not be read is a product missing from the run: refuse it.
+    if _stop.is_set():
+        raise RuntimeError(
+            f"the store stopped answering: {MAX_FAILED_IN_A_ROW} pages in a row failed "
+            f"(last: {failed[-1][2]}); read {read} of {len(todo)} product pages, "
+            f"{skipped} not tried")
+    if failed:
+        raise RuntimeError(f"{len(failed)} of {len(todo)} product pages failed after "
+                           f"{TRIES} tries (first: {failed[0][1]}: {failed[0][2]})")
+    if gone > MAX_GONE_SHARE * len(todo):
+        raise RuntimeError(f"{gone} of {len(todo)} sitemap links answer 404: more than "
+                           f"{MAX_GONE_SHARE:.0%}, the run stops (never saved short)")
+    # listed = products the sitemap lists that still exist; rows are one per condition, so the
+    # check above (every page read) is the real completeness check.
+    return rows, len(urls) - gone
 
 
 if __name__ == "__main__":

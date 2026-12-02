@@ -11,6 +11,12 @@ Per product the JSON-LD gives: name, sku (Comsys's own code = product_id), mpn (
 part number), gtin13, brand, category (a string, e.g. "Toner & Ink") plus a BreadcrumbList, and an
 Offer with priceCurrency ("NZD"), price (incl. GST), itemCondition and availability. Prices are the
 New Zealand dollar amounts the site shows; the price number is stored as-is.
+In stock is NOT taken from the JSON-LD availability: it says InStock on pages that show "Out of
+Stock" (12-02, e.g. d-link-dap-x2850-access-point). The page's own product data ("initialProduct"
+in the Next.js payload) has availability_status and stock_qty. Checked on 40 random pages 12-02:
+"in_stock" shows Add to Cart; "out_of_stock" and "available_to_order" show Out of Stock; with no
+status (null), stock_qty > 0 shows Add to Cart and 0 Out of Stock. available follows that (the
+JSON-LD availability only when a page has neither); stock_qty is saved as the page data has it.
 
 The catalogue is large, so product pages are fetched a few at a time (threaded) and de-duplicated by
 sku; a page that 404s or carries no Product JSON-LD is skipped.
@@ -46,6 +52,12 @@ CURRENCY = "NZD"
 LOC_RE = re.compile(r"<loc>\s*([^<]+?)\s*</loc>", re.I)
 LD_RE = re.compile(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.S | re.I)
 PRODUCT_RE = re.compile(r"^https?://comsys\.co\.nz/product/.+", re.I)
+# stock_qty / availability_status of the page's "initialProduct" (escaped JSON in the Next.js payload)
+STOCK_RE = re.compile(r'\\?"stock_qty\\?"\s*:\s*(-?\d+(?:\.\d+)?)')
+# A null status matches too (group(1) None), so a later product's status on the page is never taken.
+STATUS_RE = re.compile(r'\\?"availability_status\\?"\s*:\s*(?:\\?"([a-z_]+)|null)')
+PRODUCT_WINDOW = 8000   # the page's own product data ends well inside this (12-02: status at <= 3,400)
+OUT_STATUSES = {"out_of_stock", "available_to_order"}     # both show "Out of Stock"
 
 CONDITIONS = {"newcondition": "New", "usedcondition": "Used",
               "refurbishedcondition": "Refurbished", "damagedcondition": "Damaged"}
@@ -135,6 +147,27 @@ def brand_of(node):
     return ""
 
 
+def page_stock(html):
+    """(availability_status, stock_qty) of the page's own product (its "initialProduct" data);
+    either is None when the page doesn't have it."""
+    i = html.find("initialProduct")
+    if i < 0:
+        return None, None
+    m = STOCK_RE.search(html, i, i + PRODUCT_WINDOW)
+    s = STATUS_RE.search(html, i, i + PRODUCT_WINDOW)
+    return (s.group(1) if s else None), (float(m.group(1)) if m else None)
+
+
+def page_available(status, stock, availability):
+    if status == "in_stock":
+        return True
+    if status in OUT_STATUSES:
+        return False
+    if stock is not None:
+        return stock > 0
+    return available_from(availability)
+
+
 def build_row(page_url, html, scraped_at):
     nodes = list(iter_ld(html))
     product = node_of(nodes, "Product")
@@ -155,6 +188,8 @@ def build_row(page_url, html, scraped_at):
     if isinstance(image, list):
         image = image[0] if image else ""
     image_url = clean(image) or None
+    status, stock = page_stock(html)
+    available = page_available(status, stock, offers.get("availability"))
     return schema.product_row({
         "scraped_at": scraped_at,
         "website": SITE,
@@ -168,7 +203,8 @@ def build_row(page_url, html, scraped_at):
         "condition": CONDITIONS.get(condition_raw, ""),
         "other_specs": f"GTIN: {gtin}" if gtin else "",
         "price": to_float(offers.get("price")),
-        "available": available_from(offers.get("availability")),
+        "available": available,
+        "stock_qty": stock,
         "image_url": image_url,
         "description": schema.plain_text(product.get("description")),
         "url": url,
