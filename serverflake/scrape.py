@@ -16,8 +16,19 @@ compare/sale price; the "Availability:" row gives the stock state ("In stock"). 
 brand, SKU, category or stock count, so those stay blank. Capacity and price-per-TB are read from
 the title when present. The snapshot is checked against the product count of the store's sitemap.
 
+Condition (12-02): only the product page shows it (<dt class="productView-info-name">Condition:</dt>
+<dd class="productView-info-value">Refurbished</dd>; 40 random pages: all "Refurbished"), and
+reading ~107k pages (~0.8 s, ~140 KB each) every day is too much. So a product keeps the condition
+of the last saved run, and product pages are read only for products without one (new products, and
+all of them until the first runs have filled it in), plus REFRESH random known ones per run so a
+changed condition is picked up. Page reads stop after PAGE_MINUTES (env SERVERFLAKE_PAGE_MINUTES);
+the rest is read by the next run. A page that cannot be read leaves only that product's condition
+empty: price and stock come from the comparison pages and are always complete.
+
 Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
+import os
+import random
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +43,11 @@ CHUNK = 200                   # product ids per comparison page
 WORKERS = 3
 DELAY = 0.3                   # between batches of requests, to stay polite
 START = 1                     # first id to scan on a full run (ids are dense from ~5,000)
+PAGE_WORKERS = 4              # product pages read at once (for the condition)
+PAGE_MINUTES = int(os.getenv("SERVERFLAKE_PAGE_MINUTES") or 150)   # page reads stop after this
+REFRESH = 300                 # known conditions read again per run (a changed condition)
+COND_RE = re.compile(r'productView-info-name">\s*Condition:\s*</dt>\s*<dd[^>]*>\s*([^<]+?)\s*</dd>', re.I)
+PAGE_ID_RE = re.compile(r'name="product_id"\s+value="(\d+)"')
 SEED = 6000                   # a known-populated id, used to find the top and for test runs
 PRICE_RE = re.compile(r"[\d,]+(?:\.\d+)?")
 CAPACITY_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(TB|GB)\b", re.I)
@@ -156,6 +172,61 @@ def find_ceiling(seed=SEED, step=20000, clear=3):
     return hi + step
 
 
+def page_condition(item):
+    """(product id, the condition its page states or "" when it states none, or None when the page
+    could not be read or is another product's)."""
+    pid, url = item
+    try:
+        html = http.get(url, tries=3, wait=10, timeout=60).text
+    except Exception as e:  # noqa: BLE001 - one unreadable page leaves one condition empty
+        print(f"WARN product page {url}: {type(e).__name__}: {str(e)[:120]}", flush=True)
+        return pid, None
+    own = PAGE_ID_RE.search(html)
+    if own and own.group(1) != pid:
+        print(f"WARN {url} shows product {own.group(1)}, not {pid}", flush=True)
+        return pid, None
+    m = COND_RE.search(html)
+    return pid, clean(m.group(1)) if m else ""
+
+
+def conditions(items, previous):
+    """{product id: condition} for every product: the last saved run's, or its page's (see the
+    module notes)."""
+    known = {pid: (previous.get(pid) or {}).get("condition") or "" for pid in items}
+    todo = [pid for pid in items if not known[pid] and items[pid]["url"]]
+    seen = [pid for pid in items if known[pid] and items[pid]["url"]]
+    todo += random.sample(seen, min(REFRESH, len(seen)))
+    print(f"conditions: {len(seen)} known from the last saved run; reading {len(todo)} product "
+          f"pages (at most {PAGE_MINUTES} min)", flush=True)
+    stop = time.time() + PAGE_MINUTES * 60
+    read = failed = changed = 0
+    with ThreadPoolExecutor(PAGE_WORKERS) as pool:
+        for i in range(0, len(todo), 400):
+            if time.time() > stop:
+                print(f"page time used up: {len(todo) - i} pages left for the next run", flush=True)
+                break
+            batch = [(pid, items[pid]["url"]) for pid in todo[i:i + 400]]
+            for pid, cond in pool.map(page_condition, batch):
+                if cond is None:
+                    failed += 1
+                    continue
+                read += 1
+                if cond and known[pid] and cond != known[pid]:
+                    changed += 1
+                if cond or not known[pid]:
+                    known[pid] = cond
+            if (i // 400) % 10 == 9:
+                print(f"  {i + len(batch)}/{len(todo)} pages: {read} read, {failed} failed", flush=True)
+            if failed > 50 and failed > read:
+                print(f"most product pages fail ({failed} of {read + failed}): page reads stopped, "
+                      "the next run tries again", flush=True)
+                break
+    filled = sum(1 for c in known.values() if c)
+    print(f"conditions: {read} pages read, {failed} failed, {changed} changed; "
+          f"{filled} of {len(items)} products have one", flush=True)
+    return known
+
+
 def build_row(p, scraped_at):
     cap = CAPACITY_RE.search(p["title"])
     capacity = f"{cap.group(1)}{cap.group(2).upper()}" if cap else ""
@@ -169,6 +240,7 @@ def build_row(p, scraped_at):
         "part_number": part_number(p["title"]),
         "title": p["title"],
         "category": "",
+        "condition": p.get("condition") or "",
         "capacity": capacity,
         "price": p["price"],
         "compare_at_price": p["compare"],
@@ -179,7 +251,7 @@ def build_row(p, scraped_at):
     })
 
 
-def scrape(limit, scraped_at):
+def scrape(limit, scraped_at, previous):
     listed = sitemap_count()
     print(f"sitemap lists {listed} products", flush=True)
     if limit:
@@ -204,8 +276,11 @@ def scrape(limit, scraped_at):
                 break
             time.sleep(DELAY)
     items = list(by_id.values())[:limit] if limit else list(by_id.values())
+    cond = conditions({p["id"]: p for p in items}, previous)
+    for p in items:
+        p["condition"] = cond.get(p["id"], "")
     return [build_row(p, scraped_at) for p in items], listed
 
 
 if __name__ == "__main__":
-    runner.run(SITE, scrape)
+    runner.run(SITE, scrape, needs_previous=True)
