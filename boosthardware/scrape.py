@@ -17,7 +17,7 @@ they produce no rows. They are picked up as "new"/"back_in_stock" once they get 
 Because only a fraction of the ~61k pages are priced, the row count is far below the page count,
 so scrape() reports listed=None (the runner's count guard does not apply) and instead guards a
 partial crawl itself: a full run aborts if more than MAX_FAILED of the product pages fail to
-fetch. The on-page "was" price (#price_new / #price_ref .original-price) becomes compare_at_price
+fetch. The on-page "was" price (#price_new / #price_ref .bh-pdp-price-was) becomes compare_at_price
 when it is above the live price. The internal product id is the add-to-cart button's data-id; it
 is shared by a product's conditions, so product_id is "<data-id>-<new|ref>" to stay unique.
 
@@ -70,13 +70,39 @@ SPEC_COLUMNS = {
     "spindle speed": "spindle_speed", "rotational speed": "spindle_speed",
     "cache": "cache",
 }
-SKIP_SPECS = {"brand"}
+# The price block's current and "was" price: the store's newer page layout (.bh-pdp-price*,
+# seen 12-02) and the older one.
+CURRENT_PRICE = ".bh-pdp-price, .current-price"
+WAS_PRICE = ".bh-pdp-price-was, .original-price"
+SKIP_SPECS = {"brand", "iscomputer"}   # "isComputer": a bare internal number, not a spec
 # price_per_tb is only meaningful for storage, not RAM/CPUs/etc.
 DRIVE_CATEGORIES = {"Hard Drives", "Solid State Drives"}
 
 
 def clean(text):
-    return re.sub(r"\s+", " ", (text or "").replace("\xa0", " ")).strip()
+    """Text with whitespace collapsed. JSON-LD values are not always strings: a list of values
+    is joined with ", ", a {name: value} object becomes "name: value; ...", a number its text."""
+    if isinstance(text, list):
+        return ", ".join(v for v in (clean(t) for t in text) if v)
+    if isinstance(text, dict):
+        return "; ".join(f"{clean(k)}: {clean(v)}" for k, v in text.items() if clean(v))
+    text = "" if text is None else str(text)
+    return re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
+
+
+def spec_pairs(props):
+    """(name, value) text pairs from JSON-LD additionalProperty. Some pages put a whole
+    {name: value} spec table in one property's value ("Specifications"): each entry becomes
+    its own pair."""
+    for p in props or []:
+        if not isinstance(p, dict):
+            continue
+        value = p.get("value")
+        if isinstance(value, dict):
+            for k, v in value.items():
+                yield clean(k), clean(v)
+        else:
+            yield clean(p.get("name")), clean(value)
 
 
 def money(text):
@@ -194,8 +220,7 @@ def parse(url, html, category, scraped_at):
     brand = clean(brand.get("name")) if isinstance(brand, dict) else clean(brand)
 
     specs, other = {}, []
-    for p in prod.get("additionalProperty") or []:
-        name, value = clean(p.get("name")), clean(p.get("value"))
+    for name, value in spec_pairs(prod.get("additionalProperty")):
         if not name or not value:
             continue
         column = SPEC_COLUMNS.get(name.lower())
@@ -224,13 +249,13 @@ def parse(url, html, category, scraped_at):
 
         price = to_float(offer.get("price"))
         if price is None and block:        # fall back to the on-page current price
-            current = block.select_one(".current-price")
+            current = block.select_one(CURRENT_PRICE)
             price = money(current.get_text()) if current else None
         if price is None:
             continue
 
-        was = money(block.select_one(".original-price").get_text()) if (
-            block and block.select_one(".original-price")) else None
+        was_el = block.select_one(WAS_PRICE) if block else None
+        was = money(was_el.get_text()) if was_el else None
         avail = (offer.get("availability") or "").rstrip("/").rsplit("/", 1)[-1]
         product_id = f"{id_by_cond.get(suffix) or fallback_id}-{suffix}"
         if product_id in seen:

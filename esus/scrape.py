@@ -9,7 +9,13 @@ walked producer by producer: /producers.php lists every brand's listing page (/f
 <link rel="next"> the page emits, de-duplicating products by id across producers. The store is slow
 to respond, so pages are fetched one at a time with a short pause; MAX_PRODUCTS caps test runs.
 
+The run is refused (nothing saved) rather than saved short when a listing page still fails after
+retries, when a producer's paging stops before the last page its pager shows, or when a price is
+not in euros.
+
 The gross ("incl. VAT") price is taken as the price (the net price is also shown on each card).
+Prices are written the IdoSell way, "1 153,36 €": a space or no-break space groups thousands
+(older pages: a dot) and the comma is the decimal point.
 Run steps, changes and env vars: common/runner.py. Columns: common/schema.py.
 """
 import re
@@ -23,7 +29,9 @@ SITE = "esus"
 BASE = "https://www.esus-it.com"
 PAGE_DELAY = 0.4            # polite pause between listing-page fetches (the store is slow)
 MAX_PAGES = 1000           # per-producer safety cap against a paging loop
-EUR_RE = re.compile(r"(\d{1,3}(?:[.\s]\d{3})*|\d+),(\d{2})")   # European "1.234,56"
+CURRENCY = "EUR"          # documented only; prices are saved as the raw number
+# European "1 234,56" / "1.234,56" (\s also matches the no-break space the store groups with)
+EUR_RE = re.compile(r"(\d{1,3}(?:[.\s]\d{3})*|\d+),(\d{2})")
 CONDITIONS = {"new": "New", "used": "Used", "refurbished": "Refurbished",
               "damaged": "Damaged", "nowy": "New"}
 
@@ -33,18 +41,33 @@ def clean(text):
 
 
 def eur(text):
-    """The first European-formatted euro amount in `text` as a float, or None."""
+    """The first European-formatted euro amount in `text` as a float, or None: "1 153,36 €"
+    -> 1153.36. A price in any other currency stops the run (the column is documented EUR)."""
     m = EUR_RE.search(text or "")
     if not m:
         return None
-    return float(m.group(1).replace(".", "").replace(" ", "") + "." + m.group(2))
+    if "€" not in text and "EUR" not in text:
+        raise RuntimeError(f"price not in euros: {clean(text)!r}; not saving a mixed-currency run")
+    return float(re.sub(r"[.\s]", "", m.group(1)) + "." + m.group(2))
 
 
 def get(url):
-    r = http.session().get(url, timeout=120)
-    r.raise_for_status()
+    r = http.get(url, timeout=120)   # retries a timeout / dropped connection, then raises
     time.sleep(PAGE_DELAY)
     return r.text
+
+
+def paging(soup):
+    """(this page's number, the last page number) from the listing's pager, or None when the
+    page has no pager (a producer with a single page)."""
+    nums, active = [], None
+    for li in soup.select("li.pagination__element.--item"):
+        t = li.get_text(strip=True)
+        if t.isdigit():
+            nums.append(int(t))
+            if "--active" in (li.get("class") or []):
+                active = int(t)
+    return (active, max(nums)) if nums and active else None
 
 
 def producer_urls():
@@ -123,12 +146,13 @@ def scrape(limit, scraped_at):
     for pi, start in enumerate(producers, 1):
         brand = ""
         url, pages = start, 0
-        while url and pages < MAX_PAGES:
-            try:
-                html = get(url)
-            except Exception as e:  # noqa: BLE001 - one bad page must not stop the run
-                print(f"WARN {url}: {e}", flush=True)
-                break
+        pager = None
+        while url:
+            if pages >= MAX_PAGES:
+                raise RuntimeError(f"{start}: more than {MAX_PAGES} pages")
+            # A page that still fails after retries raises: a producer read short would save
+            # its missing products as gone.
+            html = get(url)
             soup = BeautifulSoup(html, "html.parser")
             if not brand:
                 h1 = soup.select_one("h1")
@@ -148,6 +172,11 @@ def scrape(limit, scraped_at):
             href = nxt.get("href") if nxt else None
             url = (href if not href or href.startswith("http") else BASE + href) if href else None
             pages += 1
+            pager = paging(soup)
+        # The last page read must be the pager's last page, reached one page at a time.
+        if pager and pager != (pages, pages) or not pager and pages != 1:
+            raise RuntimeError(f"{start}: paging stopped after {pages} pages, the pager shows "
+                               f"{pager}; not saving a partial run")
         if pi % 10 == 0 or pi == len(producers):
             print(f"{pi}/{len(producers)} producers, {len(rows)} products", flush=True)
     return rows, None
