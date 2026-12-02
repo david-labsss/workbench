@@ -29,6 +29,11 @@ BASE = "https://pood.datafox.ee"
 WORKERS = 3
 PAGE_DELAY = 0.25          # polite pause inside each page fetch
 TRIES = 5                  # per page
+# A category page the store itself cannot build answers 200 with "Internal Server Error" and no
+# catalogue (12-02, home PC: networking pages 2, 3 and 4 for several minutes, in both languages,
+# then fine). Asked again BROKEN_TRIES times at both addresses; still broken = the run stops and is
+# refused (the store keeps its last saved run): a skipped page's products would look delisted.
+BROKEN_TRIES = 3
 RETRY_STATUS = {403, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 
 # datafox's own URL slugs for the server / storage / networking part of the catalogue
@@ -105,9 +110,13 @@ def get(url):
     raise RuntimeError(f"{url}: {last}")
 
 
-def fetch_catalog(cat, page):
-    """The catalogue response object embedded in one category page, or raises."""
-    url = f"{BASE}/en/{cat}" + (f"?page={page}" if page > 1 else "")
+class BrokenPage(RuntimeError):
+    """The store answered the page with its own "Internal Server Error" and no catalogue."""
+
+
+def catalog_at(url):
+    """The catalogue response object embedded in one category page; BrokenPage when the store
+    says "Internal Server Error" instead; any other missing catalogue raises RuntimeError."""
     text = get(url)
     time.sleep(PAGE_DELAY)
     m = NUXT_RE.search(text)
@@ -118,7 +127,28 @@ def fetch_catalog(cat, page):
     for idx, v in enumerate(flat):
         if isinstance(v, dict) and "products" in v and "total" in v and "pageSize" in v:
             return resolve(idx)
+    if "Internal Server Error" in flat:
+        raise BrokenPage(f"the store's own server error on {url}")
     raise RuntimeError(f"no catalogue object in {url}")
+
+
+def fetch_catalog(cat, page):
+    """One category page's catalogue object. Read from the store's own-language address
+    (/<cat>), then /en/<cat>: since about 12-01 English category pages after the first often
+    answer "Internal Server Error", and some pages fail in both (home PC, 12-02). Same products,
+    ids, names, prices and stock fields both ways (checked on one page); product links stay /en/
+    (build_row). Raises BrokenPage when every try of both addresses is the store's own error (the
+    run then stops: never saved short)."""
+    query = f"?page={page}" if page > 1 else ""
+    last = None
+    for attempt in range(BROKEN_TRIES):
+        for url in (f"{BASE}/{cat}{query}", f"{BASE}/en/{cat}{query}"):
+            try:
+                return catalog_at(url)
+            except BrokenPage as e:
+                last = e
+        time.sleep(5 * (attempt + 1))
+    raise last
 
 
 def to_float(v):

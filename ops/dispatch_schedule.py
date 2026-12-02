@@ -23,6 +23,10 @@ The evening slot (2026-11-17): our own store (usithardware) is read at 17:00 PKT
 pricing job's 12:50 PKT run has changed its prices (done by about 15:30), so Price Monitor and the
 dashboard's QA see the prices the store has that day instead of the day before. The pricing job's
 list check needs this read to be under 26 hours old at its next run: about 20 hours.
+2026-12-02: the evening round reads its sites even when the pricing run already started a read that
+day. That early read (about 7 minutes after the run's last write) saved the OLD prices: the store's
+list lags behind its own updates (11-30: 45 of 45 sampled still old at 13:43 PKT, new by 16:04 PKT;
+the pricing chat confirmed 300 of 300), so only the 17:00 read has the day's prices.
 """
 import json
 import os
@@ -59,22 +63,6 @@ if not n:
     raise SystemExit(0)
 hdr = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/vnd.github+json",
        "X-GitHub-Api-Version": "2022-11-28"}
-
-
-def started_today(site):
-    """A scrape.yml run of this site started since 07:00 UTC today and did not fail (queued, running or done).
-
-    2026-11-18 (Shahzaib's call, user's go): the US IT pricing job starts our store's read itself the moment its run
-    has written (usit-daily-prices lib/store-read.mjs, about 14:20-15:30 PKT), so the 17:00 PKT evening slot is only
-    the backup: it skips a site that was already read that day. If GitHub cannot be asked, the read goes ahead."""
-    since = time.strftime("%Y-%m-%dT07:00:00Z", time.gmtime())
-    url = f"https://api.github.com/repos/{REPO}/actions/workflows/scrape.yml/runs"
-    try:
-        r = requests.get(url, headers=hdr, params={"created": f">={since}", "per_page": 100}, timeout=30)
-        runs = r.json().get("workflow_runs", []) if r.status_code == 200 else []
-    except (requests.RequestException, ValueError):
-        return False
-    return any(x.get("display_title") == f"Scrape {site}" and x.get("conclusion") in (None, "success") for x in runs)
 
 
 def slot_since(now=None):
@@ -151,11 +139,6 @@ def started_this_round():
 
 
 if not ONLY:
-    before = len(mine)
-    if SLOT == "evening":
-        mine = [(s, v) for s, v in mine if not (v.get("wf", "scrape") == "scrape" and started_today(s))]
-        if len(mine) < before:
-            print(f"{before - len(mine)} evening site(s) already read today (the pricing run started them): skipped")
     started = started_this_round()
     if started:
         mine = [(s, v) for s, v in mine if s not in started]
