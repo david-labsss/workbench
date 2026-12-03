@@ -31,9 +31,11 @@ PAGE_DELAY = 0.25          # polite pause inside each page fetch
 TRIES = 5                  # per page
 # A category page the store itself cannot build answers 200 with "Internal Server Error" and no
 # catalogue (12-02, home PC: networking pages 2, 3 and 4 for several minutes, in both languages,
-# then fine). Asked again BROKEN_TRIES times at both addresses; still broken = the run stops and is
-# refused (the store keeps its last saved run): a skipped page's products would look delisted.
-BROKEN_TRIES = 3
+# then fine). The store's CDN can also keep such a page and answer it again ("cf-cache-status: HIT"),
+# so each try also asks for the page with an extra address word the store ignores (12-03: the same list
+# on two healthy pages). Asked again BROKEN_TRIES times at the three addresses; still broken = the run stops
+# and is refused (the store keeps its last saved run): a skipped page's products would look delisted.
+BROKEN_TRIES = 4
 RETRY_STATUS = {403, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 
 # datafox's own URL slugs for the server / storage / networking part of the catalogue
@@ -135,19 +137,21 @@ def catalog_at(url):
 def fetch_catalog(cat, page):
     """One category page's catalogue object. Read from the store's own-language address
     (/<cat>), then /en/<cat>: since about 12-01 English category pages after the first often
-    answer "Internal Server Error", and some pages fail in both (home PC, 12-02). Same products,
+    answer "Internal Server Error", and some pages fail in both (home PC, 12-02); last, the same page with
+    an extra word, which the CDN has no kept copy of. Same products,
     ids, names, prices and stock fields both ways (checked on one page); product links stay /en/
-    (build_row). Raises BrokenPage when every try of both addresses is the store's own error (the
+    (build_row). Raises BrokenPage when every try of all addresses is the store's own error (the
     run then stops: never saved short)."""
     query = f"?page={page}" if page > 1 else ""
     last = None
     for attempt in range(BROKEN_TRIES):
-        for url in (f"{BASE}/{cat}{query}", f"{BASE}/en/{cat}{query}"):
+        fresh = f"{BASE}/{cat}{query}{'&' if query else '?'}r={int(time.time())}"
+        for url in (f"{BASE}/{cat}{query}", f"{BASE}/en/{cat}{query}", fresh):
             try:
                 return catalog_at(url)
             except BrokenPage as e:
                 last = e
-        time.sleep(5 * (attempt + 1))
+        time.sleep(15 * (attempt + 1))
     raise last
 
 
