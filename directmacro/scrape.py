@@ -92,6 +92,9 @@ DRIVE_CATEGORIES = (
 CACHE_RE = re.compile(r"\b(\d+)\s*MB\s+Cache\b", re.I)
 
 _local = threading.local()
+# None = plain HTTPS (GitHub). directmacro/click.py sets it to a function query -> (status, body)
+# that posts from inside a real Chrome tab a person cleared Cloudflare's check in.
+TRANSPORT = None
 
 
 # ---------------------------------------------------------------- GraphQL
@@ -115,12 +118,19 @@ def gql(query):
     "no more products" (the store answers some errors with HTTP 200 + an errors key)."""
     for attempt in range(1, 5):
         try:
-            r = session().post(GRAPHQL, json={"query": query}, timeout=180)
-            body = r.json()
-            if r.status_code == 200 and body.get("data") and not body.get("errors"):
+            if TRANSPORT:
+                status, text = TRANSPORT(query)
+                try:
+                    body = json.loads(text)
+                except ValueError:
+                    raise RuntimeError(f"HTTP {status}: not JSON: {text[:200]!r}") from None
+            else:
+                r = session().post(GRAPHQL, json={"query": query}, timeout=180)
+                status, body = r.status_code, r.json()
+            if status == 200 and body.get("data") and not body.get("errors"):
                 return body["data"]
             errors = body.get("errors") or []
-            message = f"HTTP {r.status_code}: {str(errors)[:300]}"
+            message = f"HTTP {status}: {str(errors)[:300]}"
             if any((e.get("extensions") or {}).get("category") == "graphql-input"
                    for e in errors):
                 raise ValueError(f"GraphQL rejected the query (retrying won't help): {message}")

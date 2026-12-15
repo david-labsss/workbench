@@ -21,23 +21,19 @@ import json
 import os
 import sys
 import time
-from urllib.parse import unquote, urlparse
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
 
-import psycopg
 from psycopg import sql
 
-from common import db
+from common import db, live_check
+from common.live_check import MISMATCHES, Unclear, compare
 from directmacro.scrape import SITE, gql
 
 SAMPLE = 25  # products checked per run, as in the dashboard's QA
 MAX_MISMATCH = 0.1  # passes when at most this share of the products it could check differ
 MIN_CHECKED = 10  # below this many products checked, the run is "not checked"
-MISMATCHES = ("price", "stock", "price+stock")
 FIELDS = "uid stock_status price_range { minimum_price { final_price { value } } }"
-
-
-class Unclear(Exception):
-    """The product can't be checked (not found again): not a mismatch."""
 
 
 def own_id(uid):
@@ -67,28 +63,15 @@ def live_product(row):
     }
 
 
-def compare(row, live):
-    """Prices match to the cent (0 and no price are the same: "call for price"); stock is
-    compared only when both sides know it."""
-    saved = float(row["price"]) if row["price"] else None
-    now = live["price"] or None
-    price_ok = saved == now if saved is None or now is None else abs(saved - now) <= 0.01
-    stock_ok = row["available"] is None or live["available"] is None or row["available"] == live["available"]
-    if price_ok and stock_ok:
-        return "match"
-    if not price_ok and not stock_ok:
-        return "price+stock"
-    return "stock" if price_ok else "price"
-
-
-def qa_connect():
-    """The qa_writer role on the same server as DATABASE_URL."""
-    password = os.getenv("QA_DB_PASSWORD")
-    if not password:
-        sys.exit("QA_DB_PASSWORD is not set (add it under the repo's Settings > Secrets > Actions)")
-    url = urlparse(os.environ["DATABASE_URL"])
-    return psycopg.connect(host=url.hostname, port=url.port or 5432, dbname=unquote(url.path.lstrip("/")),
-                           user="qa_writer", password=password, connect_timeout=30)
+def look_up(sample, workers=4):
+    """directmacro/click.py's check after a run from a PC: (live or None, error or None) per product."""
+    def one(row):
+        try:
+            return live_product(row), None
+        except Exception as e:  # noqa: BLE001 - that product's result
+            return None, e         # SystemExit (the window is gone) ends the whole check instead
+    with ThreadPoolExecutor(workers) as pool:
+        return list(pool.map(one, sample))
 
 
 def status_of(results):
@@ -143,16 +126,8 @@ def main():
         print("QA skipped: the run has no products", flush=True)
         return
 
-    # One INSERT, so every row gets the same checked_at
-    values = [(SITE, run_id, row["product_id"], row["url"], "api" if live else None, row["price"],
-               live["price"] if live else None, row["available"], live["available"] if live else None,
-               result, note) for row, live, result, note in checks]
-    placeholders = ", ".join(["(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"] * len(values))
-    with qa_connect() as conn:
-        conn.execute(
-            "INSERT INTO qa_checks (website, run_id, product_id, url, source, saved_price, live_price,"
-            f" saved_available, live_available, result, note) VALUES {placeholders}",
-            [v for row in values for v in row])
+    with live_check.connect() as conn:
+        live_check.insert(conn, SITE, run_id, checks, "api")
 
     tally = {}
     for _, _, result, _ in checks:

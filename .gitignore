@@ -11,6 +11,9 @@ credentials*.json
 .venv/
 .venv-serversupply/
 serversupply/.chrome-profile/
+# DirectMacro by hand on a PC (directmacro/run.bat)
+.venv-directmacro/
+directmacro/.chrome-profile/
 
 # scratch/temp dumps (may contain other clients secrets)
 *.tmp.json
