@@ -27,6 +27,9 @@ list check needs this read to be under 26 hours old at its next run: about 20 ho
 day. That early read (about 7 minutes after the run's last write) saved the OLD prices: the store's
 list lags behind its own updates (11-30: 45 of 45 sampled still old at 13:43 PKT, new by 16:04 PKT;
 the pricing chat confirmed 300 of 300), so only the 17:00 read has the day's prices.
+2026-12-15: the pricing run was late and its early read started at 16:26 PKT, inside the hour before the
+round that SLOT_MARGIN lets in, so the 17:00 round skipped usithardware (200 of 200 sampled prices stayed
+old). The evening round now counts only the reads started from 17:00 on (started_this_round).
 """
 import json
 import os
@@ -118,8 +121,11 @@ def started_this_round():
     cron ran the whole round again from 12:40 PKT: prodisknetwork was read at 16:47 PKT, after the 12:50 PKT
     price run, and the sites already read that morning were read twice. A round run again (n8n's 10:20 PKT
     recovery start, or the backup) now starts only the sites this round has not started. If GitHub cannot be
-    asked, nothing counts as started (every site goes ahead, as before)."""
-    since = slot_since().strftime("%Y-%m-%dT%H:%M:%SZ")
+    asked, nothing counts as started (every site goes ahead, as before).
+
+    The evening round counts from its own time, without the margin: a read of our own store in the hour
+    before it is the pricing run's early one, which saves the old prices (2026-12-15)."""
+    since = (slot_since() + (SLOT_MARGIN if SLOT == "evening" else timedelta(0))).strftime("%Y-%m-%dT%H:%M:%SZ")
     done = set()
     for wf in sorted({v.get("wf", "scrape") for _, v in mine}):
         url = f"https://api.github.com/repos/{REPO}/actions/workflows/{wf}.yml/runs"
