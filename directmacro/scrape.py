@@ -29,6 +29,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from functools import partial
 import threading
 
 import requests
@@ -49,6 +50,10 @@ SKU_PAGE = 9999  # SKU-only lookups: one page covers any filter under the cap
 MAX_ALIASES = 10  # the store rejects requests with more queries than this
 PACK_ROWS = 1500  # small partitions are packed into one request up to this many rows
 PACK_SKU_ROWS = 20000
+TRIES = 6  # times one request is sent before the run stops
+WAITS = (10, 20, 40, 60, 90)  # seconds before each next try
+SPLIT_TRIES = 3  # tries after which a request that can be split, and times out, is split
+SMALL_PAGES = 4  # a page that keeps timing out is read as (up to) this many smaller ones
 TEST_ROWS_PER_PARTITION = 50
 
 SITE = "directmacro"
@@ -113,10 +118,18 @@ def session():
     return _local.session
 
 
-def gql(query):
+class StoreBusy(RuntimeError):
+    """The store kept failing, with no answer in time (HTTP 5xx) or a broken connection: the
+    same products asked for in smaller requests may still come through."""
+
+
+def gql(query, tries=TRIES, busy_tries=TRIES):
     """Run one GraphQL request. Any error raises: a failed request must never look like
-    "no more products" (the store answers some errors with HTTP 200 + an errors key)."""
-    for attempt in range(1, 5):
+    "no more products" (the store answers some errors with HTTP 200 + an errors key).
+    busy_tries: give up after this many tries when the store is busy (StoreBusy)."""
+    busy = False
+    for attempt in range(1, tries + 1):
+        status = 0
         try:
             if TRANSPORT:
                 status, text = TRANSPORT(query)
@@ -136,15 +149,33 @@ def gql(query):
                 raise ValueError(f"GraphQL rejected the query (retrying won't help): {message}")
             raise RuntimeError(message)
         except (requests.RequestException, RuntimeError) as e:
-            if attempt == 4:
-                raise RuntimeError(f"GraphQL request failed 4 times: {e}") from e
+            busy = busy or status == 0 or status >= 500
+            if attempt >= (min(tries, busy_tries) if busy else tries):
+                kind = StoreBusy if busy else RuntimeError
+                raise kind(f"GraphQL request failed {attempt} times: {e}") from e
             print(f"WARN GraphQL attempt {attempt} failed: {e}", flush=True)
-            time.sleep(10 * attempt)
+            time.sleep(WAITS[min(attempt, len(WAITS)) - 1])
 
 
-def run_aliased(subqueries):
-    """Up to MAX_ALIASES `products(...)` queries in one request; results in the same order."""
-    data = gql("{" + " ".join(f"q{i}:{s}" for i, s in enumerate(subqueries)) + "}")
+def run_aliased(subqueries, smaller=None):
+    """Up to MAX_ALIASES `products(...)` queries in one request; results in the same order.
+    A request the store can't answer in time is sent again as two halves, down to one query;
+    smaller[i] (if given) is how to read query i when it fails even alone."""
+    alone = len(subqueries) == 1
+    last_way = alone and not (smaller and smaller[0])
+    try:
+        data = gql("{" + " ".join(f"q{i}:{s}" for i, s in enumerate(subqueries)) + "}",
+                   busy_tries=TRIES if last_way else SPLIT_TRIES)
+    except StoreBusy:
+        if last_way:
+            raise
+        if alone:
+            return [smaller[0]()]
+        half = len(subqueries) // 2
+        print(f"WARN a request with {len(subqueries)} queries keeps failing, sending it as "
+              f"{half} + {len(subqueries) - half}", flush=True)
+        return (run_aliased(subqueries[:half], smaller and smaller[:half])
+                + run_aliased(subqueries[half:], smaller and smaller[half:]))
     return [data[f"q{i}"] for i in range(len(subqueries))]
 
 
@@ -499,10 +530,33 @@ def fetch_variants(sku):
     return items[0]
 
 
+def fetch_small_pages(leaf, page):
+    """One page that keeps failing, read as up to SMALL_PAGES smaller ones: the same products,
+    as PAGE is a multiple of SMALL_PAGES, and a page of less than PAGE is always a whole group
+    (its page 1)."""
+    size = PAGE // SMALL_PAGES
+    first = (page - 1) * SMALL_PAGES + 1
+    print(f"WARN a page of up to {PAGE} products keeps failing, reading it {size} at a time",
+          flush=True)
+    out = None
+    for p in range(first, first + SMALL_PAGES):
+        if out and (p - 1) * size >= out["total_count"]:
+            break  # the store refuses a page after the last one
+        res, = run_aliased([products_query(leaf.filter, size, p, leaf.sort, PRODUCT_FIELDS)])
+        if out:
+            out["items"] += res["items"]
+        else:
+            out = res
+    return out
+
+
 def fetch_page_batch(batch):
-    return run_aliased([
-        products_query(leaf.filter, page_size(leaf, size), page, leaf.sort, PRODUCT_FIELDS)
-        for leaf, page, size in batch])
+    sizes = [page_size(leaf, size) for leaf, _, size in batch]
+    return run_aliased(
+        [products_query(leaf.filter, n, page, leaf.sort, PRODUCT_FIELDS)
+         for (leaf, page, _), n in zip(batch, sizes)],
+        [partial(fetch_small_pages, leaf, page) if n > PAGE // SMALL_PAGES else None
+         for (leaf, page, _), n in zip(batch, sizes)])
 
 
 def scrape(limit, scraped_at):

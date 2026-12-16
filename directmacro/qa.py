@@ -49,7 +49,7 @@ def live_product(row):
     if not url_key:
         raise Unclear("no product page")
     data = gql(f"{{ products(filter: {{ url_key: {{ eq: {json.dumps(url_key)} }} }}) {{ items {{ {FIELDS} "
-               f"... on ConfigurableProduct {{ variants {{ product {{ {FIELDS} }} }} }} }} }} }}")
+               f"... on ConfigurableProduct {{ variants {{ product {{ {FIELDS} }} }} }} }} }} }}", tries=4)
     items = []
     for item in data["products"]["items"]:
         items.append(item)
